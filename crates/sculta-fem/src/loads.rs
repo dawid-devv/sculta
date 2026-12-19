@@ -413,14 +413,24 @@ fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<[f64; 3]> {
 /// model units²)`. Triangles are split until their longest edge is at most `max_edge`; each leaf uses the 3-point
 /// edge-midpoint rule (exact for quadratics).
 fn cad_quadrature(mesh: &PolyMesh, sel: &crate::bc::Selector, max_edge: f64) -> Vec<(Vec3, Vec3, f64)> {
+    // Halve the longest edge: the point count stays proportional to the area for slivers (long shaft facets),
+    // where splitting into four grows with the square of the aspect ratio.
     fn rec(a: Vec3, b: Vec3, c: Vec3, n: Vec3, max_edge: f64, out: &mut Vec<(Vec3, Vec3, f64)>) {
-        let longest = (b - a).len().max((c - b).len()).max((a - c).len());
-        if longest > max_edge {
-            let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
-            rec(a, ab, ca, n, max_edge, out);
-            rec(ab, b, bc, n, max_edge, out);
-            rec(ca, bc, c, n, max_edge, out);
-            rec(ab, bc, ca, n, max_edge, out);
+        let (lab, lbc, lca) = ((b - a).len(), (c - b).len(), (a - c).len());
+        if lab.max(lbc).max(lca) > max_edge {
+            if lab >= lbc && lab >= lca {
+                let m = (a + b) * 0.5;
+                rec(a, m, c, n, max_edge, out);
+                rec(m, b, c, n, max_edge, out);
+            } else if lbc >= lca {
+                let m = (b + c) * 0.5;
+                rec(a, b, m, n, max_edge, out);
+                rec(a, m, c, n, max_edge, out);
+            } else {
+                let m = (c + a) * 0.5;
+                rec(a, b, m, n, max_edge, out);
+                rec(m, b, c, n, max_edge, out);
+            }
             return;
         }
         let ar = (b - a).cross(c - a).len() * 0.5;

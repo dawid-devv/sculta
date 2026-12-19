@@ -101,14 +101,24 @@ impl WallSamples {
         // Area-weighted points: every triangle is split until its pieces are about `edge` long, one point per piece
         // at its centroid. Pieces from many tiny facets are thinned to MAX_SAMPLES with a fixed stride.
         let edge = (2.0 * total / MAX_SAMPLES as f64).sqrt();
+        // Halving the longest edge keeps the piece count proportional to the area even for slivers (a 1000 x 1 mm
+        // shaft facet); splitting into four would grow with the square of the aspect ratio.
         fn split(a: Vec3, b: Vec3, c: Vec3, n: Vec3, edge: f64, depth: u32, out: &mut Vec<(Vec3, Vec3, f64)>) {
-            let longest = (b - a).len().max((c - b).len()).max((a - c).len());
-            if longest > edge && depth < 12 {
-                let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
-                split(a, ab, ca, n, edge, depth + 1, out);
-                split(ab, b, bc, n, edge, depth + 1, out);
-                split(ca, bc, c, n, edge, depth + 1, out);
-                split(ab, bc, ca, n, edge, depth + 1, out);
+            let (lab, lbc, lca) = ((b - a).len(), (c - b).len(), (a - c).len());
+            if lab.max(lbc).max(lca) > edge && depth < 40 {
+                if lab >= lbc && lab >= lca {
+                    let m = (a + b) * 0.5;
+                    split(a, m, c, n, edge, depth + 1, out);
+                    split(m, b, c, n, edge, depth + 1, out);
+                } else if lbc >= lca {
+                    let m = (b + c) * 0.5;
+                    split(a, b, m, n, edge, depth + 1, out);
+                    split(a, m, c, n, edge, depth + 1, out);
+                } else {
+                    let m = (c + a) * 0.5;
+                    split(a, b, m, n, edge, depth + 1, out);
+                    split(m, b, c, n, edge, depth + 1, out);
+                }
                 return;
             }
             out.push(((a + b + c) * (1.0 / 3.0), n, 0.5 * (b - a).cross(c - a).len()));

@@ -250,8 +250,10 @@ the inner-corner cell is still too stiff (one trilinear element cannot open a re
 corners, gave it a full share. A plate with a hole in tension (100×40×5, 20 kN on the cut end face) showed the same
 at its end-face corners (h = 2.35: +73 %). `--force` is now a uniform traction on the CAD triangles spread with the
 hex8 shape functions, like pressure: a node far from the material gets only its small share. Bracket h = 2.4:
-0.553 mm (−7.0 %, 170 MPa); plate h = 1.9 … 2.35 within 1 % of h = 0.6 (0.0562 mm). Torque still uses the
-voxel-face corners.
+0.553 mm (−7.0 %, 170 MPa); plate h = 1.9 … 2.35 within 1 % of h = 0.6 (0.0562 mm); the same plate turned 30°
+about z (slanted end faces, scaled full cells) stays within +12 % up to h = 2.8 (old cut cells: +99 % at h = 1.6).
+Torque still uses the voxel-face corners; 50 N·m on the plate end, h = 1.6 … 2.5: −7 … +7 % against h = 0.6 (old
+cut cells −20 … −40 %), no outlier.
 
 **Thin-wall warning.** Over the same sweep the bracket stays within ±4 % from 2.6 cells through its 6 mm walls
 (h ≤ 2.3) and scatters between −9 % and +8 % at 2.5 cells and fewer. The voxel model now measures the wall
