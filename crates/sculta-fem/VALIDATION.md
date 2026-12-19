@@ -245,6 +245,21 @@ Limit: when both walls of a joint end inside the same cell and each has fewer th
 the inner-corner cell is still too stiff (one trilinear element cannot open a re-entrant corner): −8.7 %. With
 ≥ 3 cells through every wall (the mesh rule) the bracket is within 2.1 %.
 
+**Forces on cut faces.** A sweep of the bracket over h = 1.0 … 3.2 (step 0.1) found h = 2.4 at 1.125 mm (+89 %,
+1319 MPa): a corner node of a cut cell at the bore hangs on a small box, and the force, spread over the voxel-face
+corners, gave it a full share. A plate with a hole in tension (100×40×5, 20 kN on the cut end face) showed the same
+at its end-face corners (h = 2.35: +73 %). `--force` is now a uniform traction on the CAD triangles spread with the
+hex8 shape functions, like pressure: a node far from the material gets only its small share. Bracket h = 2.4:
+0.553 mm (−7.0 %, 170 MPa); plate h = 1.9 … 2.35 within 1 % of h = 0.6 (0.0562 mm). Torque still uses the
+voxel-face corners.
+
+**Thin-wall warning.** Over the same sweep the bracket stays within ±4 % from 2.6 cells through its 6 mm walls
+(h ≤ 2.3) and scatters between −9 % and +8 % at 2.5 cells and fewer. The voxel model now measures the wall
+thickness along the normal at about 6000 area-weighted surface points (rays to the opposite wall) and warns when at
+least 1 % of the surface (and 2×2 cells) has ≤ 2.5 cells through it, with the share, the thickness, where it is and
+the voxel for 3 cells. `--converge` adds a note when only the coarse level falls below the limit (bracket: h = 2
+vs 3, u_max +1.5 %, part of it wall resolution).
+
 ## Thermal loads (tests/thermal.rs)
 
 Initial strain `eps_th = alpha dT` (isotropic, linear-elastic), `sigma = D (eps - eps_th)`. Uniform `dT`, a linear

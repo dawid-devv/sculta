@@ -540,21 +540,42 @@ pub fn assemble(m: &Model, loads: &[Load]) -> Result<Assembled> {
                 if w_sum == 0.0 {
                     return Err(FemError::Model("every load node is also fixed; the load would vanish".into()));
                 }
-                for (n, &w) in fs.weight.iter().enumerate() {
-                    for c in 0..3 {
-                        fl[3 * n + c] = force[c] * w / w_sum;
+                // Uniform traction F / A on the TRUE CAD surface, spread with the trilinear shape functions like a
+                // pressure. In a cut cell the surface lies inside the cell, so a node far from the material gets
+                // only its small shape-function share; the voxel-face corners would load it like a surface node.
+                let parsed = parse_selector(sel).map_err(|e| FemError::Input(format!("load: {e}")))?;
+                let quad = cad_quadrature(m.mesh, &parsed, 0.5 * m.grid.h);
+                let area: f64 = quad.iter().map(|q| q.2).sum();
+                let ft = Vec3::new(force[0], force[1], force[2]);
+                if area > 0.0 {
+                    for &(pt, nrm, ar) in &quad {
+                        let Some(nodes) = scatter_point(m, pt, nrm, ft * (ar / area)) else { continue };
+                        for (n, v) in nodes {
+                            if n != u32::MAX && !m.fixed[n as usize] {
+                                for c in 0..3 {
+                                    fl[3 * n as usize + c] += [v.x, v.y, v.z][c];
+                                }
+                            }
+                        }
                     }
                 }
-                // The line of action must pass through the CAD area centroid of the selection (the staircase
-                // face centroid can sit up to a cell away from it).
+                if fl.iter().all(|v| *v == 0.0) {
+                    // No quadrature point found a cell (feature thinner than the voxels): voxel-face corners.
+                    for (n, &w) in fs.weight.iter().enumerate() {
+                        for c in 0..3 {
+                            fl[3 * n + c] = force[c] * w / w_sum;
+                        }
+                    }
+                }
+                // The resultant must be the full force through the CAD area centroid of the selection: shares on
+                // clamped nodes or outside the cells go to the free load nodes.
                 if let Some(cc) = cad_area_centroid(m.mesh, m.unit_m, sel) {
-                    let ft = Vec3::new(force[0], force[1], force[2]);
                     let pos: Vec<Vec3> = (0..n_nodes).map(|n| node_pos(m, n) * m.unit_m).collect();
                     let zero = Vec3::new(0.0, 0.0, 0.0);
                     if let Some(dev) = restore_resultant(&pos, &mut fl, (zero, zero), (ft, cc.cross(ft)), ft.len()) {
-                        if dev > 0.02 {
+                        if dev > 0.02 && fs.dropped == 0 {
                             warnings.push(format!(
-                                "force '{sel}': the voxel face centroid was {:.1}% (of the lever arm) off the CAD face centroid; line of action restored",
+                                "force '{sel}': {:.1}% of the load (force or lever arm) was not carried by the cells; resultant restored",
                                 100.0 * dev
                             ));
                         }

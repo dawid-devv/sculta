@@ -32,6 +32,7 @@ pub mod tetrefine;
 pub mod vtk;
 pub mod tetprecond;
 pub mod voxel;
+pub mod wall;
 
 pub use heatmap::{heatmap_scale_mpa, render_deformed_png, render_stress_png, stress_heatmap_mesh};
 pub use loads::{Load, LoadSummary};
@@ -765,6 +766,34 @@ pub fn analyze_cases(mesh: &PolyMesh, unit: Unit, opts: &FemOptions) -> Result<V
     Ok(sols)
 }
 
+/// Warning for walls with fewer than [`wall::MIN_CELLS`] cells through them, measured along the surface normal on
+/// area-weighted points; names the share of the surface, the wall thickness, where it is and the voxel to use.
+/// For an assembly the part with the largest thin share is reported.
+fn thin_wall_warning(meshes: &[&PolyMesh], h: f64, mesh_vol: f64) -> Option<String> {
+    let worst = meshes
+        .iter()
+        .filter_map(|m| wall::WallSamples::of(m)?.thinner_than(wall::MIN_CELLS * h))
+        .filter(|t| wall::worth_warning(t, h))
+        .max_by(|a, b| a.area_frac.total_cmp(&b.area_frac))?;
+    let rec = worst.t_med / wall::WANT_CELLS;
+    let est = (mesh_vol / (rec * rec * rec)) as u64;
+    let (lo, hi) = (worst.lo, worst.hi);
+    Some(format!(
+        "thin walls: {:.0} % of the surface (x {}..{}, y {}..{}, z {}..{}) is on walls ~{} thick, measured along the normal, with only {:.1} cells through them (want >= 3); bending deflection and stresses there can be ~10 % off. Recommended voxel {} (~{} cells; raise max_cells to allow it)",
+        100.0 * worst.area_frac,
+        fmt_g(lo.x),
+        fmt_g(hi.x),
+        fmt_g(lo.y),
+        fmt_g(hi.y),
+        fmt_g(lo.z),
+        fmt_g(hi.z),
+        fmt_g(worst.t_med),
+        worst.t_med / h,
+        fmt_g(rec),
+        est
+    ))
+}
+
 /// Solve again at about 1.5 x the spacing and attach the comparison to every case. A coarse grid that does not fit
 /// the geometry changes the modelled volume (a staircase, not discretisation error), so when its volume differs
 /// from the fine model's by more than 2 % a few neighbouring factors are tried and the best one is kept.
@@ -795,8 +824,27 @@ fn convergence_check(mesh: &PolyMesh, unit: Unit, opts: &FemOptions, sols: &mut 
     }
     match best {
         Some((dv, coarse)) => {
+            // A coarse grid with walls under the limit (that the fine grid resolves) moves the result through the
+            // wall resolution, not only through discretisation: say so next to the verdict.
+            let hc = coarse[0].report.h;
+            let wall_note = wall::WallSamples::of(mesh).and_then(|ws| {
+                let c = ws.thinner_than(wall::MIN_CELLS * hc).filter(|t| wall::worth_warning(t, hc))?;
+                let fine_ok = ws.thinner_than(wall::MIN_CELLS * h).is_none_or(|t| !wall::worth_warning(&t, h));
+                fine_ok.then(|| {
+                    format!(
+                        "converge: at the coarse voxel {} walls ~{} thick ({:.0} % of the surface) have only {:.1} cells through them while the fine model resolves them; part of the change is wall resolution, judge by the fine result",
+                        fmt_g(hc),
+                        fmt_g(c.t_med),
+                        100.0 * c.area_frac,
+                        c.t_med / hc
+                    )
+                })
+            });
             for (f, c) in sols.iter_mut().zip(&coarse) {
                 f.report.convergence = Some(ConvergenceReport::compare(&f.report, &c.report));
+                if let Some(n) = &wall_note {
+                    f.report.warnings.push(n.clone());
+                }
                 if dv >= 0.02 {
                     f.report.warnings.push(format!(
                         "converge: the coarse model's volume differs by {:.1} % from the fine one (the grid does not fit the geometry); treat the verdict with care",
@@ -1082,18 +1130,12 @@ fn run_analysis(
             fmt_g(min_dim / 4.0)
         ));
     }
-    if let Some(w) = wall_ref {
-        if w / h < 2.5 {
-            let rec = w / 3.0;
-            let est = (mesh_vol / (rec * rec * rec)) as u64;
-            warnings.push(format!(
-                "thin walls (~{} thick, 1st-percentile ray thickness; facets next to holes can read thin) have only {:.1} cells through them; stresses there are unreliable. Recommended voxel {} (~{} cells; raise max_cells to allow it)",
-                fmt_g(w),
-                w / h,
-                fmt_g(rec),
-                est
-            ));
-        }
+    let wall_meshes: Vec<&PolyMesh> = match assy {
+        Some(a) => a.meshes.clone(),
+        None => vec![mesh],
+    };
+    if let Some(w) = thin_wall_warning(&wall_meshes, h, mesh_vol) {
+        warnings.push(w);
     }
     let vox_cells = if frac_cells.is_empty() {
         n_cells as f64

@@ -95,7 +95,9 @@ fn angle_bracket_deflection_no_longer_depends_on_grid_alignment() {
     let script = "units(\"mm\")\nhalter = box(60, 40, 6, z0=0)\n  | add(box(6, 40, 50, at=(-27, 0, 25)))\n  | cut(cyl(4, 20, at=(15, 0, 3)))\n";
     let u_ref = 0.595;
     // At least 3 cells through the walls (mesh rule): within 3 %; below it (2-2.4 cells) within 10 %.
-    for (h, tol) in [(2.0, 3.0), (1.75, 3.0), (1.5, 3.0), (1.25, 3.0), (3.0, 10.0), (2.5, 10.0)] {
+    // h = 2.4: a corner node of the bore's cut cell hangs on a small box; when the force went to the voxel-face
+    // corners it took a full share and moved 1.125 mm (+89 %, 1319 MPa). The force now follows the CAD surface.
+    for (h, tol) in [(2.0, 3.0), (1.75, 3.0), (1.5, 3.0), (1.25, 3.0), (3.0, 10.0), (2.5, 10.0), (2.4, 10.0)] {
         let o = FemOptions {
             fix: "min_x".into(),
             load: "near(15,0,3,5.5)".into(),
@@ -110,5 +112,57 @@ fn angle_bracket_deflection_no_longer_depends_on_grid_alignment() {
         assert!(e.abs() < tol, "h={h}: u_max {} ({e:+.1}%)", sol.report.umax_mm);
         // Nominal bending stress at the wall root is about 110 MPa: no spurious peaks from the slab cells.
         assert!(sol.report.vm_surf_p99_mpa < 130.0, "h={h}: surface p99 {}", sol.report.vm_surf_p99_mpa);
+    }
+}
+
+const BRACKET: &str = "units(\"mm\")\nhalter = box(60, 40, 6, z0=0)\n  | add(box(6, 40, 50, at=(-27, 0, 25)))\n  | cut(cyl(4, 20, at=(15, 0, 3)))\n";
+
+fn bracket_opts(voxel: Option<f64>) -> FemOptions {
+    FemOptions {
+        fix: "min_x".into(),
+        load: "near(15,0,3,5.5)".into(),
+        force: [0.0, 0.0, -800.0],
+        material: "aluminium".into(),
+        voxel,
+        ..FemOptions::default()
+    }
+}
+
+#[test]
+fn walls_under_two_and_a_half_cells_are_flagged_with_the_voxel_to_use() {
+    // 6 mm walls: h = 2.5 is 2.4 cells (bracket -9 %), h = 2.3 is 2.6 cells (within 2 %).
+    let (_, sol) = analyze_script(BRACKET, None, &bracket_opts(Some(2.5))).expect("analysis");
+    let w = sol.report.warnings.iter().find(|w| w.starts_with("thin walls:")).expect("thin-wall warning");
+    eprintln!("[slab warn] {w}");
+    assert!(w.contains("~6.000 thick") && w.contains("2.4 cells"), "{w}");
+    assert!(w.contains("Recommended voxel 2.000") && w.contains("max_cells"), "{w}");
+    let (_, sol) = analyze_script(BRACKET, None, &bracket_opts(Some(2.3))).expect("analysis");
+    assert!(!sol.report.warnings.iter().any(|w| w.starts_with("thin walls:")), "{:?}", sol.report.warnings);
+}
+
+#[test]
+fn converge_says_when_the_coarse_grid_does_not_resolve_the_walls() {
+    // Automatic h = 2 (3 cells), coarse h = 3 (2 cells): the u_max change is partly wall resolution.
+    let o = FemOptions { converge: true, ..bracket_opts(None) };
+    let (_, sol) = analyze_script(BRACKET, None, &o).expect("analysis");
+    assert!(
+        sol.report.warnings.iter().any(|w| w.starts_with("converge:") && w.contains("wall resolution")),
+        "{:?}",
+        sol.report.warnings
+    );
+}
+
+#[test]
+fn end_force_on_a_cut_face_loads_the_cells_by_their_material() {
+    // Plate with a hole in tension, 20 kN on the end face x = 100 that the grid cuts. Reference h = 0.6: 0.0562 mm.
+    // Voxel-face corners loaded the outer corner node of the end face's edge cells like a surface node:
+    // h = 2.35 read 0.0971 mm (+73 %), 642 MPa; h = 2.2 +40 %.
+    let script = "units(\"mm\")\np = box(100, 40, 5, at=(50,0,2.5)) | cut(cyl(8, 20, at=(50,0,2.5)))\n";
+    for h in [2.35, 2.2, 2.05, 1.9] {
+        let o = FemOptions { fix: "min_x".into(), load: "max_x".into(), force: [20000.0, 0.0, 0.0], voxel: Some(h), ..FemOptions::default() };
+        let (_, sol) = analyze_script(script, None, &o).expect("analysis");
+        let e = pct(sol.report.umax_mm, 0.0562);
+        eprintln!("[slab tension h={h}] u_max {:.4} mm ({e:+.1}%)", sol.report.umax_mm);
+        assert!(e.abs() < 5.0, "h={h}: u_max {} ({e:+.1}%)", sol.report.umax_mm);
     }
 }
