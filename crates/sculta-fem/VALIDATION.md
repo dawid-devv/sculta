@@ -214,6 +214,37 @@ probe at D (-3.1 / -0.6 / -2.3 %, sizes 2 and 4 % guards) at two of three sizes,
 sizes; the finest size misses by the edge-cell effect, not by noise. Tried and dropped: edge/corner cell mean instead of
 max over faces (no change), reading sliver cells (fill < 0.5) from the next cell inward (LE1 +8.5 %, Kirsch probe +1.7 %).
 
+## Cut-cell walls off the grid (tests/slab.rs)
+
+Scaling the full cell by its fill fraction keeps a cut cell's volume but spreads its material over the whole
+cell. A wall that is not a whole number of cells thick then bends too stiff: a 5 mm plate at h = 2 mm (2.5 cells)
+deflected 24 % too little and its design stress came out 24 % low (unsafe). This was also the cause of the 36 %
+`--converge` jump on the angle bracket (issue #742): h and 1.5 h resolved the 6 mm walls differently.
+
+Now three ray passes (x, y, z) read the fill and the fill centroid of every cut cell exactly along each axis. A cell
+whose material is a box against its faces (wall face, outer edge, corner) or a union of slabs (inner corner where
+two walls meet) gets a hex8 element integrated over that region only (2×2×2 Gauss points per box, Taylor-corrected
+incompatible modes, so the constant-strain patch test holds; stress read in the material). Curved and slanted cuts
+(bores, chamfers) and thin edge boxes (extent < 1/4) keep the scaled full cell. `SCULTA_SLAB=off` restores the old
+cut cells.
+
+| Case (u_max) | reference | old cut cells | now |
+|---|---|---|---|
+| Plate 200×20×5, h = 2.0 | 6.049 mm (h = 1.25, aligned) | 4.610 (−23.8 %) | 6.046 (−0.04 %) |
+| Plate, h = 1.7 | 6.049 | 5.776 (−4.5 %) | 6.152 (+1.7 %) |
+| Plate, h = 1.5 | 6.049 | 5.352 (−11.5 %) | 6.121 (+1.2 %) |
+| Plate design stress (h = 2 / 1.7 / 1.5) | 228.9 MPa | 174.0 (−24 %) at h = 2 | +1.2 / +0.8 / −0.4 % |
+| Angle bracket (6 mm walls), h = 3 | 0.595 mm (TET10 h = 1.5) | 0.430 (−28 %) | 0.575 (−3.4 %) |
+| h = 2.5 | 0.595 | 0.439 (−26 %) | 0.544 (−8.7 %) |
+| h = 2.0 (aligned) | 0.595 | 0.583 (−2.1 %) | 0.583 (−2.1 %) |
+| h = 1.75 | 0.595 | 0.515 (−13 %) | 0.594 (−0.2 %) |
+| h = 1.5 | 0.595 | 0.491 (−17 %) | 0.588 (−1.2 %) |
+| h = 1.25 | 0.595 | 0.570 (−4.2 %) | 0.583 (−2.0 %) |
+
+Limit: when both walls of a joint end inside the same cell and each has fewer than 3 cells (h = 2.5: 2.4 cells),
+the inner-corner cell is still too stiff (one trilinear element cannot open a re-entrant corner): −8.7 %. With
+≥ 3 cells through every wall (the mesh rule) the bracket is within 2.1 %.
+
 ## Thermal loads (tests/thermal.rs)
 
 Initial strain `eps_th = alpha dT` (isotropic, linear-elastic), `sigma = D (eps - eps_th)`. Uniform `dT`, a linear

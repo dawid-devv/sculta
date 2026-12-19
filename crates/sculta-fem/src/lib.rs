@@ -41,7 +41,7 @@ use crate::bc::{face_nodes, parse_selector, select_boundary_faces, DIRS};
 use crate::loads::{assemble, Model};
 use crate::element::{von_mises, HexElement};
 use crate::solver::{solve_pcg_with, HexOperator};
-use crate::voxel::{voxelize, voxelize_frac, voxelize_parts, VoxelGrid};
+use crate::voxel::{voxelize, voxelize_frac_moments, voxelize_parts, VoxelGrid};
 use sculta_core::math::Vec3;
 use sculta_core::{PolyMesh, Scene, Unit};
 use sculta_lang::{eval_script, Dialect};
@@ -1041,11 +1041,15 @@ fn run_analysis(
         None => Some((8, 0.05)),
     };
     let mut frac_cells: Vec<f32> = Vec::new();
+    let mut cell_slab: Vec<Option<crate::voxel::CellShape>> = Vec::new();
     let (grid, owner, overlaps) = match assy {
         Some(a) => voxelize_parts(&a.meshes, h).map_err(FemError::Mesh)?,
         None => match fc_cfg {
             Some((sub, thr)) => {
-                let (g, f) = voxelize_frac(mesh, h, sub, thr).map_err(FemError::Mesh)?;
+                let (g, mut f, c) = voxelize_frac_moments(mesh, h, sub, thr).map_err(FemError::Mesh)?;
+                if !matches!(std::env::var("SCULTA_SLAB").ok().as_deref(), Some("off" | "0")) {
+                    cell_slab = crate::voxel::cut_cell_slabs(mesh, &g, sub, &mut f, &c).map_err(FemError::Mesh)?;
+                }
                 frac_cells = f;
                 (g, Vec::new(), 0)
             }
@@ -1298,10 +1302,14 @@ fn run_analysis(
     let mut op = HexOperator::new(&els[0].k, &elems, e_pa_of(0) * h_m, n_dofs)
         .with_threads(solver::default_threads(), solver::PARALLEL_MIN_ELEMS)
         .with_radial_constraints(radial, 1e2 * e_ref * h_m);
+    // Per-element stress operator of slab cut cells (palette index, operators); empty = centre of the full cell.
+    let mut slab_stress: (Vec<u8>, Vec<Vec<f64>>) = (Vec::new(), Vec::new());
     if assy.is_none() && !frac_cells.is_empty() {
+        let (kes, set, sops) = cut_cell_palette(&els[0].k, part_mats[0].poisson, &elem_cell, &cell_slab).map_err(FemError::Input)?;
+        slab_stress = (set.clone(), sops);
         op = op.with_materials(solver::ElemMaterials {
-            kes: vec![els[0].k.clone()],
-            set: vec![0u8; elems.len()],
+            kes,
+            set,
             scale: elem_cell.iter().map(|&c| e_pa_of(0) * h_m * frac_cells[c] as f64).collect(),
         });
     }
@@ -1524,6 +1532,10 @@ fn run_analysis(
         let pi = elem_part[e] as usize;
         let sig_scale = e_pa_of(pi) / h_m;
         let el = &els[part_set[pi]];
+        let s_op: &[f64] = match slab_stress.0.get(e) {
+            Some(&id) if id > 0 => &slab_stress.1[id as usize],
+            _ => &el.s_center,
+        };
         let mut ue = [0.0f64; 24];
         for (n, &node) in en.iter().enumerate() {
             let b = 3 * node as usize;
@@ -1531,7 +1543,7 @@ fn run_analysis(
         }
         let mut sv = [0.0f64; 6];
         for (r, out) in sv.iter_mut().enumerate() {
-            let row = &el.s_center[r * 24..(r + 1) * 24];
+            let row = &s_op[r * 24..(r + 1) * 24];
             *out = sig_scale * row.iter().zip(ue.iter()).map(|(a, b)| a * b).sum::<f64>();
         }
         if let Some(tf) = &thermal {
@@ -2274,4 +2286,54 @@ pub fn cases_summary(sols: &[FemSolution]) -> String {
         s.push_str(&format!("worst: {} SF={}{}", r.case, fmt_g(r.safety_factor), if r.converged { "" } else { " (unconverged)" }));
     }
     s
+}
+
+/// Element stiffness palette, per-element palette index and per-entry stress operator (see [`cut_cell_palette`]).
+type CutCellPalette = (Vec<Vec<f64>>, Vec<u8>, Vec<Vec<f64>>);
+
+/// Stiffness palette for cut cells: entry 0 is the full cell; a partly filled cell whose material is a box or a
+/// union of slabs ([`voxel::cut_cell_slabs`]) gets the element integrated over that region only
+/// ([`HexElement::boxes`]), stored divided by its fill so that the per-element scale stays `E · h · fill`. Other cut
+/// cells keep the scaled full cell. Returns the palette, each element's entry and each entry's stress operator
+/// (empty for the full cell). `SCULTA_SLAB=off` restores the scaled full cell for every cut cell (comparison only).
+fn cut_cell_palette(
+    k_full: &[f64],
+    nu: f64,
+    elem_cell: &[usize],
+    cell_shape: &[Option<voxel::CellShape>],
+) -> std::result::Result<CutCellPalette, String> {
+    let mut kes: Vec<Vec<f64>> = vec![k_full.to_vec()];
+    let mut sops: Vec<Vec<f64>> = vec![Vec::new()];
+    let mut set = vec![0u8; elem_cell.len()];
+    if cell_shape.is_empty() {
+        return Ok((kes, set, sops));
+    }
+    let mut index: std::collections::HashMap<Vec<[i32; 6]>, u8> = std::collections::HashMap::new();
+    for (e, &c) in elem_cell.iter().enumerate() {
+        let Some((boxes, fill)) = &cell_shape[c] else { continue };
+        let key: Vec<[i32; 6]> = boxes
+            .iter()
+            .map(|(lo, hi)| {
+                let r = |v: f64| (v * 128.0).round() as i32;
+                [r(lo[0]), r(lo[1]), r(lo[2]), r(hi[0]), r(hi[1]), r(hi[2])]
+            })
+            .collect();
+        let id = match index.get(&key) {
+            Some(&id) => id,
+            None => {
+                if kes.len() >= 255 {
+                    continue;
+                }
+                let el = HexElement::boxes(nu, boxes)?;
+                let f = *fill as f64;
+                kes.push(el.k.iter().map(|v| v / f).collect());
+                sops.push(el.s_center);
+                let id = (kes.len() - 1) as u8;
+                index.insert(key, id);
+                id
+            }
+        };
+        set[e] = id;
+    }
+    Ok((kes, set, sops))
 }

@@ -235,6 +235,13 @@ fn fill_solid(mesh: &PolyMesh, origin: Vec3, h: f64, nx: usize, ny: usize, nz: u
 /// `sub x sub` X-rays per cell (exact along x). Returns the grid (`solid` = fraction >= `min_frac`; the
 /// parity-rule occupancy is replaced) and the fraction per cell (0 for empty cells).
 pub fn voxelize_frac(mesh: &PolyMesh, h: f64, sub: usize, min_frac: f64) -> Result<(VoxelGrid, Vec<f32>), String> {
+    voxelize_frac_moments(mesh, h, sub, min_frac).map(|(g, f, _)| (g, f))
+}
+
+/// [`voxelize_frac`] plus the centroid of the filled part of every cell in the cell's natural coordinates
+/// (each axis -1..1; `[0, 0, 0]` for full and empty cells). A wall that ends inside a cell pulls the centroid
+/// towards the side where the material is, which tells the solver how to place the cut-cell stiffness.
+pub fn voxelize_frac_moments(mesh: &PolyMesh, h: f64, sub: usize, min_frac: f64) -> Result<FracMoments, String> {
     if !(h.is_finite() && h > 0.0) {
         return Err(format!("voxel size must be finite and > 0 (got {h})"));
     }
@@ -276,6 +283,7 @@ pub fn voxelize_frac(mesh: &PolyMesh, h: f64, sub: usize, min_frac: f64) -> Resu
         }
     }
     let mut frac = vec![0.0f32; nx * ny * nz];
+    let mut mom = vec![[0.0f64; 3]; nx * ny * nz];
     let w = 1.0 / (sub * sub) as f64;
     for kk in 0..nzs {
         for jj in 0..nys {
@@ -285,23 +293,157 @@ pub fn voxelize_frac(mesh: &PolyMesh, h: f64, sub: usize, min_frac: f64) -> Resu
             }
             row.sort_by(f64::total_cmp);
             let base = nx * (jj / sub + ny * (kk / sub));
+            // Ray position inside its cell in natural coordinates (-1..1).
+            let ly = 2.0 * ((jj % sub) as f64 + 0.5) / sub as f64 - 1.0;
+            let lz = 2.0 * ((kk % sub) as f64 + 0.5) / sub as f64 - 1.0;
             for pair in row.chunks_exact(2) {
                 let (x0, x1) = (pair[0], pair[1]);
                 let i0 = (((x0 - origin.x) / h).floor().max(0.0)) as usize;
                 let i1 = (((x1 - origin.x) / h).floor().max(0.0) as usize).min(nx - 1);
                 for i in i0..=i1 {
                     let xs = origin.x + i as f64 * h;
-                    let ov = (x1.min(xs + h) - x0.max(xs)).max(0.0);
-                    frac[base + i] += (ov / h * w) as f32;
+                    let (a, b) = (x0.max(xs), x1.min(xs + h));
+                    let ov = (b - a).max(0.0);
+                    let wf = ov / h * w;
+                    frac[base + i] += wf as f32;
+                    let lx = (a + b - 2.0 * xs) / h - 1.0;
+                    let m = &mut mom[base + i];
+                    m[0] += wf * lx;
+                    m[1] += wf * ly;
+                    m[2] += wf * lz;
                 }
             }
         }
     }
     let solid: Vec<bool> = frac.iter().map(|&f| f as f64 >= min_frac).collect();
+    let cent: Vec<[f32; 3]> = frac
+        .iter()
+        .zip(&mom)
+        .map(|(&f, m)| if f > 1e-6 { [(m[0] / f as f64) as f32, (m[1] / f as f64) as f32, (m[2] / f as f64) as f32] } else { [0.0; 3] })
+        .collect();
     for f in frac.iter_mut() {
         *f = f.min(1.0);
     }
-    Ok((VoxelGrid { origin, h, nx, ny, nz, solid }, frac))
+    Ok((VoxelGrid { origin, h, nx, ny, nz, solid }, frac, cent))
+}
+
+/// Grid, per-cell fill fraction and per-cell fill centroid (natural coordinates; x exact, y and z sampled).
+pub type FracMoments = (VoxelGrid, Vec<f32>, Vec<[f32; 3]>);
+
+/// Material of a cut cell modelled as disjoint boxes in natural coordinates (`[-1, 1]³`), and its fill fraction.
+pub type CellShape = (Vec<([f64; 3], [f64; 3])>, f32);
+
+/// Largest mismatch between the fill a shape model predicts for a ray pass and the fill that pass measured.
+const SHAPE_TOL: f64 = 0.02;
+/// Box extents are rounded to multiples of 1/64 of the cell (keeps the element palette small).
+const SHAPE_LEVELS: f64 = 64.0;
+
+/// Shape model for the partly filled cells of a cut-cell grid. The X-ray pass of [`voxelize_frac_moments`] is exact
+/// along x but samples y and z in steps of `1/sub`, so a wall ending inside a cell across y or z gets a fill that is
+/// off by up to `1/(2 sub)` of the cell, and a scaled full cell spreads the material over the whole cell. This casts
+/// the same rays along y and along z (by permuting the mesh axes; the grid is centred on the bounding box, so the
+/// cells coincide). Along each ray axis the fill centroid then gives the extent of the material exactly for two
+/// shapes: a box against the cell's faces (a wall face, an outer edge or corner: extent = 1 − |offset|) and a union
+/// of slabs (an inner corner where walls meet: extent = |offset| · fill / (1 − fill)). The model whose predicted fill
+/// matches what all three passes measured (within [`SHAPE_TOL`]) is returned and `frac` set to its fill; curved or slanted cuts
+/// (bores, chamfers) match neither and keep the scaled full cell (`None`).
+pub fn cut_cell_slabs(mesh: &PolyMesh, grid: &VoxelGrid, sub: usize, frac: &mut [f32], cent_x: &[[f32; 3]]) -> Result<Vec<Option<CellShape>>, String> {
+    let (nx, ny, nz) = (grid.nx, grid.ny, grid.nz);
+    let n = nx * ny * nz;
+    let mut out = vec![None; n];
+    if frac.len() != n || cent_x.len() != n {
+        return Ok(out);
+    }
+    let partial = |f: f64| f > 1e-3 && f < 0.995;
+    let permuted = |map: fn(Vec3) -> Vec3| -> PolyMesh {
+        let mut m = mesh.clone();
+        for v in m.verts.iter_mut() {
+            *v = map(*v);
+        }
+        m
+    };
+    // Rays along y: coordinates (y, z, x); rays along z: coordinates (z, x, y).
+    let (gy, fy, cy) = voxelize_frac_moments(&permuted(|v| Vec3::new(v.y, v.z, v.x)), grid.h, sub, 0.0)?;
+    let (gz, fz, cz) = voxelize_frac_moments(&permuted(|v| Vec3::new(v.z, v.x, v.y)), grid.h, sub, 0.0)?;
+    if (gy.nx, gy.ny, gy.nz) != (ny, nz, nx) || (gz.nx, gz.ny, gz.nz) != (nz, nx, ny) {
+        return Ok(out);
+    }
+    let q = |e: f64| ((e * SHAPE_LEVELS).round() / SHAPE_LEVELS).clamp(1.0 / SHAPE_LEVELS, 1.0);
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = i + nx * (j + ny * k);
+                if !grid.solid[c] {
+                    continue;
+                }
+                let iy = j + ny * (k + nz * i);
+                let iz = k + nz * (i + nx * j);
+                // Each pass is exact only along its own rays: every axis is read from its own pass.
+                let f = [frac[c].min(1.0) as f64, fy[iy].min(1.0) as f64, fz[iz].min(1.0) as f64];
+                let off = [cent_x[c][0] as f64, cy[iy][0] as f64, cz[iz][0] as f64];
+                let fm = (f[0] + f[1] + f[2]) / 3.0;
+                if !partial(fm) {
+                    continue;
+                }
+                let axes: Vec<usize> = (0..3).filter(|&a| partial(f[a]) && off[a].abs() > 0.02).collect();
+                if axes.is_empty() {
+                    continue;
+                }
+                let high = |a: usize| off[a] > 0.0;
+                // Box against the faces: extent 1 - |offset| on every cut axis.
+                let e_box: Vec<f64> = axes.iter().map(|&a| q(1.0 - off[a].abs())).collect();
+                let fill_box: f64 = e_box.iter().product();
+                // Union of slabs: |offset| * f = e (1 - e) * prod(1 - e_other) and 1 - f = prod(1 - e) give e directly.
+                let e_uni: Vec<f64> = axes.iter().map(|&a| q(off[a].abs() * f[a] / (1.0 - f[a]))).collect();
+                let fill_uni = 1.0 - e_uni.iter().map(|e| 1.0 - e).product::<f64>();
+                // Each pass reads its own axis exactly but the other two at `sub` ray positions per cell: predict what
+                // every pass would measure for the model and take the worst mismatch.
+                let ray = |e: f64| (e * sub as f64).round() / sub as f64;
+                let resid = |es: &[f64], union: bool| -> f64 {
+                    (0..3)
+                        .map(|p| {
+                            let mut pred = 1.0f64;
+                            for (&a, &e) in axes.iter().zip(es) {
+                                let v = if a == p { e } else { ray(e) };
+                                pred *= if union { 1.0 - v } else { v };
+                            }
+                            let pred = if union { 1.0 - pred } else { pred };
+                            (pred - f[p]).abs()
+                        })
+                        .fold(0.0, f64::max)
+                };
+                let (r_box, r_uni) = (resid(&e_box, false), resid(&e_uni, true));
+                let slab = |a: usize, e: f64| if high(a) { [1.0 - 2.0 * e, 1.0] } else { [-1.0, -1.0 + 2.0 * e] };
+                // An edge or corner box with a thin extent leaves the cell's far nodes almost unattached (stiffness
+                // ~ e³); such cells keep the scaled full cell. A one-axis slab is safe at any thickness.
+                let box_ok = axes.len() == 1 || e_box.iter().all(|&e| e >= 0.25);
+                let (boxes, fill) = if box_ok && r_box <= r_uni && r_box < SHAPE_TOL {
+                    let (mut lo, mut hi) = ([-1.0; 3], [1.0; 3]);
+                    for (&a, &e) in axes.iter().zip(&e_box) {
+                        [lo[a], hi[a]] = slab(a, e);
+                    }
+                    (vec![(lo, hi)], fill_box)
+                } else if r_uni < SHAPE_TOL && e_uni.iter().all(|&e| e < 1.0) {
+                    // Disjoint pieces: the slab of each axis minus the slabs of the axes before it.
+                    let mut boxes = Vec::new();
+                    for (idx, (&a, &e)) in axes.iter().zip(&e_uni).enumerate() {
+                        let (mut lo, mut hi) = ([-1.0; 3], [1.0; 3]);
+                        [lo[a], hi[a]] = slab(a, e);
+                        for (&b, &eb) in axes.iter().zip(&e_uni).take(idx) {
+                            [lo[b], hi[b]] = if high(b) { [-1.0, 1.0 - 2.0 * eb] } else { [-1.0 + 2.0 * eb, 1.0] };
+                        }
+                        boxes.push((lo, hi));
+                    }
+                    (boxes, fill_uni)
+                } else {
+                    continue;
+                };
+                frac[c] = fill as f32;
+                out[c] = Some((boxes, fill as f32));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Surface von Mises of element `e`, confirmed by its neighbours: the second largest value among the element and

@@ -54,12 +54,51 @@ fn b_block(g: [f64; 3]) -> [[f64; 3]; 6] {
 pub struct HexElement {
     /// Condensed stiffness, row-major 24×24 (DOF order: node0 x,y,z, node1 x,y,z, …).
     pub k: Vec<f64>,
-    /// Stress at the element centre per unit displacement, row-major 6×24 (`σ = E/h · S·u`).
+    /// Stress at the element centre (slab: centre of the material) per unit displacement, row-major 6×24
+    /// (`σ = E/h · S·u`).
     pub s_center: Vec<f64>,
 }
 
 impl HexElement {
     pub fn new(nu: f64) -> Result<Self, String> {
+        Self::integrated(nu, &[([-1.0; 3], [1.0; 3])])
+    }
+
+    /// Element of a partly filled cut cell whose material is a slab against one face: along `axis` (0 = x,
+    /// 1 = y, 2 = z) the filled part runs from the low face (`high = false`) or the high face (`high = true`)
+    /// over the fraction `f` of the cell; the other two directions are full. Integrating only over the filled
+    /// slab keeps the material at the side of the cell where it really is, so a wall that is not a whole number
+    /// of cells thick keeps its bending stiffness (scaling the full cell by `f` moves the material outwards and
+    /// stiffens thin walls by up to ~30 %).
+    pub fn slab(nu: f64, axis: usize, high: bool, f: f64) -> Result<Self, String> {
+        if !(f > 0.0 && f <= 1.0) || axis > 2 {
+            return Err(format!("slab element needs 0 < f <= 1 and axis 0..2 (got f={f}, axis={axis})"));
+        }
+        let (mut lo, mut hi) = ([-1.0; 3], [1.0; 3]);
+        if high {
+            lo[axis] = 1.0 - 2.0 * f;
+        } else {
+            hi[axis] = -1.0 + 2.0 * f;
+        }
+        Self::integrated(nu, &[(lo, hi)])
+    }
+
+    /// Element integrated over a region made of disjoint natural-coordinate boxes `lo..hi` inside the cell
+    /// (`[-1, 1]³`): a cut cell whose material is a box (outer edge or corner of a wall) or a union of slabs
+    /// (inner corner where two walls meet). The volume-weighted Taylor correction keeps the patch test.
+    pub fn boxes(nu: f64, boxes: &[([f64; 3], [f64; 3])]) -> Result<Self, String> {
+        let ok = |lo: &[f64; 3], hi: &[f64; 3]| (0..3).all(|a| lo[a] >= -1.0 - 1e-12 && hi[a] <= 1.0 + 1e-12 && hi[a] > lo[a]);
+        if boxes.is_empty() || !boxes.iter().all(|(lo, hi)| ok(lo, hi)) {
+            return Err("cut-cell element needs non-empty boxes inside [-1, 1]^3".into());
+        }
+        Self::integrated(nu, boxes)
+    }
+
+    /// Condensed element integrated with 2×2×2 Gauss points over the natural-coordinate box `lo..hi` (exact for
+    /// the quadratic integrands of a box). The incompatible-mode gradients get Taylor's correction (their mean over
+    /// the box is removed) so the element still passes the constant-strain patch test on a partial box; on the
+    /// full cube the mean is zero and the element is the classical Wilson-Taylor brick.
+    fn integrated(nu: f64, boxes: &[([f64; 3], [f64; 3])]) -> Result<Self, String> {
         if !(nu > -1.0 && nu < 0.5) {
             return Err(format!("Poisson ratio must be in (-1, 0.5) (got {nu})"));
         }
@@ -68,11 +107,23 @@ impl HexElement {
         let mut kuu = vec![0.0; 24 * 24];
         let mut kua = vec![0.0; 24 * 9];
         let mut kaa = vec![0.0; 9 * 9];
-        // h = 1 → ∂/∂x = 2 ∂/∂ξ, det J = 1/8, Gauss weights 1.
-        let w = 0.125;
-        for &xi in &[-g, g] {
-            for &eta in &[-g, g] {
-                for &zeta in &[-g, g] {
+        // Mean incompatible-mode gradient over the region (d/dξ (1 − ξ²) = −2ξ, times 2 for h = 1), volume-weighted
+        // over its disjoint boxes: Taylor's correction.
+        let vol = |lo: &[f64; 3], hi: &[f64; 3]| (0..3).map(|a| 0.5 * (hi[a] - lo[a])).product::<f64>();
+        let v_all: f64 = boxes.iter().map(|(lo, hi)| vol(lo, hi)).sum();
+        let mean = |a: usize| -> f64 { boxes.iter().map(|(lo, hi)| vol(lo, hi) * 2.0 * (-2.0) * 0.5 * (lo[a] + hi[a])).sum::<f64>() / v_all };
+        let (mx, my, mz) = (mean(0), mean(1), mean(2));
+        for &(lo, hi) in boxes {
+        // Gauss points on lo..hi per axis; h = 1 → ∂/∂x = 2 ∂/∂ξ, det J = 1/8, weights (len/2) per axis.
+        let pts = |a: usize| -> [f64; 2] {
+            let (m, r) = (0.5 * (lo[a] + hi[a]), 0.5 * (hi[a] - lo[a]));
+            [m - r * g, m + r * g]
+        };
+        let w = 0.125 * vol(&lo, &hi);
+        let (px, py, pz) = (pts(0), pts(1), pts(2));
+        for &xi in &px {
+            for &eta in &py {
+                for &zeta in &pz {
                     let mut bu = [[0.0f64; 24]; 6];
                     for (n, p) in NODES.iter().enumerate() {
                         let dxi = 0.125 * p[0] * (1.0 + eta * p[1]) * (1.0 + zeta * p[2]);
@@ -87,9 +138,9 @@ impl HexElement {
                     }
                     let mut ba = [[0.0f64; 9]; 6];
                     let mode_grads = [
-                        [2.0 * (-2.0 * xi), 0.0, 0.0],
-                        [0.0, 2.0 * (-2.0 * eta), 0.0],
-                        [0.0, 0.0, 2.0 * (-2.0 * zeta)],
+                        [2.0 * (-2.0 * xi) - mx, 0.0, 0.0],
+                        [0.0, 2.0 * (-2.0 * eta) - my, 0.0],
+                        [0.0, 0.0, 2.0 * (-2.0 * zeta) - mz],
                     ];
                     for (m, mg) in mode_grads.iter().enumerate() {
                         let blk = b_block(*mg);
@@ -143,6 +194,7 @@ impl HexElement {
                     }
                 }
             }
+        }
         }
 
         // Static condensation: K = Kuu − Kua · Kaa⁻¹ · Kauᵀ.
@@ -214,10 +266,24 @@ impl HexElement {
             }
         }
 
-        // Centre stress operator: bubble gradients vanish at ξ = η = ζ = 0.
+        // Stress operator at the cell centre (bubble gradients vanish there), or at the middle of a thin slab.
+        // The surface recovery extrapolates from the cell centre, so the centre is kept while it lies in the
+        // material (fill >= 1/2); a thinner slab is read at its own middle.
+        let frac = v_all;
+        let mid = |a: usize| {
+            if frac >= 0.5 {
+                0.0
+            } else {
+                boxes.iter().map(|(lo, hi)| vol(lo, hi) * 0.5 * (lo[a] + hi[a])).sum::<f64>() / v_all
+            }
+        };
+        let c = [mid(0), mid(1), mid(2)];
         let mut b0 = [[0.0f64; 24]; 6];
         for (n, p) in NODES.iter().enumerate() {
-            let blk = b_block([0.25 * p[0], 0.25 * p[1], 0.25 * p[2]]);
+            let gx = 0.25 * p[0] * (1.0 + c[1] * p[1]) * (1.0 + c[2] * p[2]);
+            let gy = 0.25 * p[1] * (1.0 + c[0] * p[0]) * (1.0 + c[2] * p[2]);
+            let gz = 0.25 * p[2] * (1.0 + c[0] * p[0]) * (1.0 + c[1] * p[1]);
+            let blk = b_block([gx, gy, gz]);
             for r in 0..6 {
                 for c in 0..3 {
                     b0[r][3 * n + c] = blk[r][c];
