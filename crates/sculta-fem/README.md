@@ -64,6 +64,28 @@ Every static report ends with a design block: peak von Mises **outside** the zon
 
 `--part bracket:pla --part pin:steel` (MCP `parts: [{name, mat}]`) analyses several scene parts bonded on one voxel grid with their own materials; per-part p99/max/SF in the report, the worst part drives the exit status. Restrict a selector to one part with `part:NAME:SEL`, e.g. `--load 'part:pin:z>12.9'`. Series bar −0.4 %, parallel force split −0.01 %, multigrid 29 vs Jacobi 561 iterations at a 1:124 stiffness jump. See §4.8.
 
+## Runtime
+
+Wall time of the installed release binary (`cargo install --path crates/sculta-fem`), including the evaluation of the Sculta script, median of 3 runs on an Apple M2 (8 cores, 8 GB), 2026-12-15:
+
+| Case | Command (abridged) | DOF | Time |
+|---|---|---|---|
+| Cantilever 20×20×200 mm, voxel (automatic size) | `run --fix min_x --load max_x --force 0,0,-1000` | 9 k | 0.05 s |
+| Same, fine voxel h = 1 mm | `… --voxel 1` | 266 k | 0.50 s |
+| Same, TET10 | `… --elem tet10` | 82 k | 0.67 s |
+| Angle bracket with bore, voxel + convergence check | `… --converge` | 13 k | 0.12 s |
+| Plate with hole 200×100×5 mm, voxel h = 1 mm | `… --voxel 1` | 361 k | 0.96 s |
+| Same, TET10 | `… --elem tet10` | 166 k | 1.4 s |
+| Same, TET10 with 3 adaptive cycles | `… --elem tet10 --adapt 3` | 219 k | 6.8 s |
+| Stepped shaft, torque + gear load, voxel h = 1 mm | `examples/shaft.sculta` | 428 k | 5.1 s |
+| Stepped shaft, 2 natural frequencies, voxel h = 2 mm | `… --modes 2` | 60 k | 1.4 s |
+| Bent tube Ø30×3 (pull-up bar), voxel h = 0.5 mm | `… --voxel 0.5` | 2.6 M | 11.7 s |
+| Simply supported IPE200 beam with lateral-torsional buckling | `frame examples/frame_ipe200_beam.json` | – | 0.01 s |
+| Sheet-metal plate, 200 shell elements | `shell examples/shell_plate.json` | 1.3 k | 0.01 s |
+| Sheet-metal box beam | `shell examples/shell_box_beam.json` | 1.9 k | 0.02 s |
+
+Rule of thumb: a static voxel check takes about 2–5 s per million DOF (default automatic size: well under 1 s), TET10 takes several times longer for the same part, and frames and shells answer in milliseconds. The TET10 path stops at 200 000 nodes; choose a coarser `--voxel` spacing (or the voxel path) for large parts.
+
 ## Solver
 
 Matrix-free CG with a geometric multigrid V-cycle (default, 30–90 iterations independent of the mesh size); `--precond jacobi` (MCP `precond`) selects plain Jacobi. 3–5× faster than Jacobi on 100–220k-cell models, see `contribute/sculta-fem.md` §2.3.
