@@ -29,11 +29,11 @@ fn initialize_list_call_round_trip() {
     let list = call(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), &[]);
     let names: Vec<&str> =
         list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["fem_check", "fem_materials"]);
-    // Token budget guard: ~4 characters per token, target well under 700 tokens.
+    assert_eq!(names, ["fem_check", "fem_materials", "fem_frame", "fem_shell"]);
+    // Token budget guard: ~4 characters per token, budget: at most ~1400 tokens.
     let chars = tools_list_json().to_string().len();
     eprintln!("[mcp] tools/list = {chars} chars (~{} tokens)", chars / 4);
-    assert!(chars < 2800, "tools/list grew to {chars} chars");
+    assert!(chars < 5600, "tools/list grew to {chars} chars");
 
     let resp = call(
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fem_check","arguments":{
@@ -54,6 +54,53 @@ fn initialize_list_call_round_trip() {
     );
     let (text, is_err) = tool_text(&mats);
     assert!(!is_err && text.contains("steel") && text.contains("pla"), "{text}");
+
+    let frame = call(
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fem_frame","arguments":{
+            "shear": false, "section": {"type": "rect", "b": 10, "h": 20}, "points": [[0,0,0],[200,0,0]],
+            "supports": [{"at": [0,0,0], "type": "fixed"}], "loads": [{"at": [200,0,0], "force": [0,0,-100]}]
+        }}}),
+        &[],
+    );
+    let (text, is_err) = tool_text(&frame);
+    assert!(!is_err && text.starts_with("FRAME OK") && text.contains("u_max=0.1905mm"), "{text}");
+    let bad = call(
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fem_frame","arguments":{"section": {"type": "rod", "d": 5}}}}),
+        &[],
+    );
+    assert!(tool_text(&bad).1);
+
+    // Frame with linear buckling: Euler column (pinned-free cantilever), load factors are reported.
+    let buck = call(
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fem_frame","arguments":{
+            "section": {"type": "rect", "b": 10, "h": 20}, "points": [[0,0,0],[0,0,300]], "buckling": 1,
+            "supports": [{"at": [0,0,0], "type": "fixed"}], "loads": [{"at": [0,0,300], "force": [0,0,-1000]}]
+        }}}),
+        &[],
+    );
+    let (text, is_err) = tool_text(&buck);
+    assert!(!is_err && text.contains("buckling"), "{text}");
+
+    // Shell: one 100x100x2 mm quad, clamped on x=0, 5 kPa pressure; tresca + SF requirement.
+    let shell_args = json!({
+        "unit": "mm", "material": "s235",
+        "nodes": [[0,0,0],[100,0,0],[100,100,0],[0,100,0]],
+        "quads": [{"n": [0,1,2,3], "t": 2.0, "pressure": 5000.0}],
+        "supports": [{"node": 0}, {"node": 3}],
+        "required_sf": 1.5, "criterion": "tresca", "max_deflection": "L/300"
+    });
+    let shell = call(
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fem_shell","arguments":shell_args}}),
+        &[],
+    );
+    let (text, is_err) = tool_text(&shell);
+    eprintln!("[mcp] fem_shell ->\n{text}");
+    assert!(!is_err && text.starts_with("SHELL") && text.contains("SF=Re/tresca"), "{text}");
+    let bad = call(
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fem_shell","arguments":{"nodes": []}}}),
+        &[],
+    );
+    assert!(tool_text(&bad).1);
 }
 
 #[test]
@@ -307,4 +354,54 @@ fn assembly_parts_through_mcp() {
         let (text, is_err) = tool_text(&r);
         assert!(is_err && text.starts_with("ERR:"), "{text}");
     }
+}
+
+#[test]
+fn converge_and_vtk_arguments() {
+    let vtk = std::env::temp_dir().join("sculta_fem_mcp_test.vtk");
+    let resp = call(
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fem_check","arguments":{
+            "code": "units(\"mm\")\nbeam = box(240, 24, 12)", "fix": "min_x", "load": "max_x", "force": [0, 0, -100],
+            "voxel": 2.0, "converge": true, "vtk": vtk.to_str().unwrap()
+        }}}),
+        &[],
+    );
+    let (text, is_err) = tool_text(&resp);
+    assert!(!is_err && text.contains("converge:") && text.contains("-> stable") && text.contains("vtk:"), "{text}");
+    let body = std::fs::read_to_string(&vtk).unwrap();
+    assert!(body.starts_with("# vtk DataFile Version 3.0") && body.contains("CELL_TYPES"));
+    let _ = std::fs::remove_file(&vtk);
+}
+
+fn check(args: Value) -> (String, bool) {
+    let r = call(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fem_check","arguments":args}}), &[]);
+    let (t, e) = tool_text(&r);
+    (t.to_string(), e)
+}
+
+#[test]
+fn agent_mistakes_get_actionable_answers() {
+    let blk = "units(\"mm\")\nblock = box(60, 30, 20, z0=0)\n";
+    // no support: says what to give
+    let (t, e) = check(json!({"code": blk, "load": "max_x", "force": [0, 0, -1]}));
+    assert!(e && t.contains("\"min_x\"") && t.contains("fix_axes"), "{t}");
+    // wrong argument name is an error with a hint, not silently ignored
+    let (t, e) = check(json!({"code": blk, "fix": "min_x", "load": "max_x", "force": [0, 0, -1], "poisson": 0.3}));
+    assert!(e && t.contains("unknown argument 'poisson'") && t.contains("use nu"), "{t}");
+    // 'material' is accepted as the alias of 'mat'
+    let (t, e) = check(json!({"code": blk, "fix": "min_x", "load": "max_x", "force": [0, 0, -1], "material": "aluminium", "voxel": 5}));
+    assert!(!e && t.contains("aluminium"), "{t}");
+    // selector outside the part: the extent is in the message
+    let (t, e) = check(json!({"code": blk, "fix": "min_x", "load": "x>50", "force": [0, 0, -1]}));
+    assert!(e && t.contains("Part extent: x -30"), "{t}");
+    // force of the wrong type
+    let (t, e) = check(json!({"code": blk, "fix": "min_x", "load": "max_x", "force": "0,0,-1"}));
+    assert!(e && t.contains("must be an array"), "{t}");
+    // missing units(): the verdict line itself says so
+    let (t, e) = check(json!({"code": "s = cyl(10, 200, z0=0)\n", "fix": "bottom", "torque": ["top:0,0,30"], "voxel": 5}));
+    assert!(!e && t.lines().next().unwrap().contains("UNITS?"), "{t}");
+    // verdict, SF and peak stress are on the first line
+    let (t, _) = check(json!({"code": blk, "fix": "min_x", "load": "max_x", "force": [0, 0, -100], "voxel": 5}));
+    let head = t.lines().next().unwrap();
+    assert!(head.starts_with("FEM OK | SF=") && head.contains("surface vm max=") && head.contains("u_max="), "{head}");
 }

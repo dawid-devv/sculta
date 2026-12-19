@@ -164,3 +164,35 @@ fn shaft_first_bending_mode_matches_beam_model() {
     assert!((el[0].freq_hz - el[1].freq_hz).abs() / f1 < 0.01);
     assert_eq!(el[0].kind, "bending");
 }
+
+/// Regression: `--modes 2 --voxel 2` on the shaft used to stop at 500 iterations (26 s, residual 1) because the
+/// free rotation about Z (an exact zero eigenvalue) never met the relative residual target and was not recognised
+/// as rigid. It must converge, report the rigid rotation and finish in reasonable time.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "large model; run with --release")]
+fn shaft_modes_two_coarse_converges_and_reports_rigid_rotation() {
+    let opts = FemOptions {
+        fix: String::new(),
+        fix_axes: vec![
+            AxisFix::parse("r>11&z>7&z<10:r").unwrap(),
+            AxisFix::parse("r>11&z>150&z<153:r").unwrap(),
+            AxisFix::parse("r<3&z<1:z").unwrap(),
+        ],
+        material: "c45".into(),
+        voxel: Some(2.0),
+        modes: 2,
+        ..FemOptions::default()
+    };
+    let t = std::time::Instant::now();
+    let (_, a) = analyze_script_full_with_roots(SRC, None, &opts, &[]).unwrap();
+    let secs = t.elapsed().as_secs_f64();
+    let r = a.modal.unwrap().report;
+    eprintln!("[shaft modal h=2] {secs:.1} s, {} it, residual {:.1e}", r.iterations, r.residual);
+    assert!(r.converged, "residual {:.1e} after {} it", r.residual, r.iterations);
+    assert!(r.iterations < 400, "{} iterations", r.iterations);
+    assert!(secs < 40.0, "{secs:.0} s");
+    assert_eq!(r.modes.iter().filter(|m| m.rigid).count(), 1, "the free rotation about Z is listed as rigid");
+    let el: Vec<_> = r.modes.iter().filter(|m| !m.rigid).collect();
+    assert_eq!(el.len(), 2);
+    assert!((el[0].freq_hz - 3488.0).abs() / 3488.0 < 0.02, "{}", el[0].freq_hz);
+}

@@ -1,0 +1,5 @@
+{"unit": "mm", "material": "steel", "buckling": 2,
+ "section": {"type": "i", "h": 200, "b": 100, "tw": 5.6, "tf": 8.5},
+ "points": [[0, 0, 0], [1500, 0, 0], [3000, 0, 0]],
+ "supports": [{"at": [0, 0, 0], "dofs": "xyz rx"}, {"at": [3000, 0, 0], "dofs": "yz rx"}],
+ "loads": [{"at": [1500, 0, 0], "force": [0, 0, -20000], "z_a": "top"}]}

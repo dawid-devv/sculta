@@ -16,6 +16,14 @@ pub enum Selector {
     /// `x<V`, `x>V`, `y<V`, `y>V`, `z<V`, `z>V`: a face matches when **all** of its vertices satisfy the
     /// bound (the core selector tests the face centroid, so triangles of a big planar face leak in).
     Coord { axis: usize, greater: bool, v: f64 },
+    /// `near(x,y,z,r)`: a face matches when all of its vertices lie within `r` of the point (a sphere patch).
+    Sphere { c: Vec3, r: f64 },
+    /// `box(x0,y0,z0,x1,y1,z1)`: a face matches when all of its vertices lie inside the box (inclusive).
+    Box { lo: Vec3, hi: Vec3 },
+    /// `line(x0,y0,z0,x1,y1,z1,tol)`: a face matches when all of its vertices lie within `tol` of the segment
+    /// (a strip of faces along an edge or a split line). Face level like every selector: the support spreads over
+    /// the nodes of the matched faces (about one cell or element wide), it is not a single node row.
+    Line { a: Vec3, b: Vec3, tol: f64 },
     Not(Box<Selector>),
     And(Box<Selector>, Box<Selector>),
     Or(Box<Selector>, Box<Selector>),
@@ -74,6 +82,37 @@ impl Selector {
                         })
                 })
                 .collect(),
+            Selector::Sphere { c, r } => mesh
+                .faces
+                .iter()
+                .map(|f| !f.verts.is_empty() && f.verts.iter().all(|&vi| (mesh.verts[vi] - *c).len() <= *r))
+                .collect(),
+            Selector::Box { lo, hi } => mesh
+                .faces
+                .iter()
+                .map(|f| {
+                    !f.verts.is_empty()
+                        && f.verts.iter().all(|&vi| {
+                            let p = mesh.verts[vi];
+                            p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z
+                        })
+                })
+                .collect(),
+            Selector::Line { a, b, tol } => {
+                let ab = *b - *a;
+                let l2 = ab.dot(ab).max(1e-300);
+                mesh.faces
+                    .iter()
+                    .map(|f| {
+                        !f.verts.is_empty()
+                            && f.verts.iter().all(|&vi| {
+                                let p = mesh.verts[vi];
+                                let t = ((p - *a).dot(ab) / l2).clamp(0.0, 1.0);
+                                (p - (*a + ab * t)).len() <= *tol
+                            })
+                    })
+                    .collect()
+            }
             Selector::Not(a) => a.mask(mesh).into_iter().map(|b| !b).collect(),
             Selector::And(a, b) => {
                 a.mask(mesh).into_iter().zip(b.mask(mesh)).map(|(x, y)| x && y).collect()
@@ -126,6 +165,43 @@ fn parse_coord(s: &str) -> Result<Option<Selector>, String> {
     Ok(Some(Selector::Coord { axis, greater, v }))
 }
 
+/// `near(x,y,z,r)`, `box(x0,y0,z0,x1,y1,z1)` and `line(x0,y0,z0,x1,y1,z1,tol)` (numbers only, any spacing).
+fn parse_patch(s: &str) -> Result<Option<Selector>, String> {
+    let low = s.trim().to_ascii_lowercase();
+    let (name, want) = if low.starts_with("line(") {
+        ("line", 7)
+    } else if low.starts_with("near(") {
+        ("near", 4)
+    } else if low.starts_with("box(") {
+        ("box", 6)
+    } else {
+        return Ok(None);
+    };
+    let inner = low[name.len()..].strip_prefix('(').and_then(|r| r.strip_suffix(')')).ok_or_else(|| format!("selector '{s}' must look like {name}(...)"))?;
+    let v: Vec<f64> = inner
+        .split(',')
+        .map(|t| t.trim().parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(|| format!("bad number '{}' in selector '{s}'", t.trim())))
+        .collect::<Result<_, _>>()?;
+    if v.len() != want {
+        return Err(format!("{name}() needs {want} numbers ({}), got {} in '{s}'", match want { 4 => "x,y,z,r", 7 => "x0,y0,z0,x1,y1,z1,tol", _ => "x0,y0,z0,x1,y1,z1" }, v.len()));
+    }
+    if want == 7 {
+        if v[6] <= 0.0 {
+            return Err(format!("tolerance must be > 0 in selector '{s}'"));
+        }
+        return Ok(Some(Selector::Line { a: Vec3::new(v[0], v[1], v[2]), b: Vec3::new(v[3], v[4], v[5]), tol: v[6] }));
+    }
+    if want == 4 {
+        if v[3] <= 0.0 {
+            return Err(format!("radius must be > 0 in selector '{s}'"));
+        }
+        return Ok(Some(Selector::Sphere { c: Vec3::new(v[0], v[1], v[2]), r: v[3] }));
+    }
+    let lo = Vec3::new(v[0].min(v[3]), v[1].min(v[4]), v[2].min(v[5]));
+    let hi = Vec3::new(v[0].max(v[3]), v[1].max(v[4]), v[2].max(v[5]));
+    Ok(Some(Selector::Box { lo, hi }))
+}
+
 /// Tag carried by every face of part `name` in an assembly's combined mesh (`part:NAME` selects them).
 pub fn part_tag(name: &str) -> String {
     format!("part:{name}")
@@ -137,6 +213,9 @@ fn parse_atom(atom: &str) -> Result<Selector, String> {
             return Err("empty part name in 'part:'".into());
         }
         return Ok(Selector::Core(FaceSelector::Tag(part_tag(name))));
+    }
+    if let Some(p) = parse_patch(atom)? {
+        return Ok(p);
     }
     if let Some(r) = parse_radial(atom)? {
         return Ok(r);
@@ -314,14 +393,15 @@ pub fn point_triangle_distance(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
     (p - (a + ab * v + ac * w)).len()
 }
 
-/// True (mesh) outward normal for every exposed voxel face that is not in `skip` (`cell * 6 + dir`),
-/// taken from the nearest mesh triangle within `1.5 h` of the face centre whose normal agrees with the
+/// True (mesh) outward normal and the signed offset of the voxel face centre from the surface plane
+/// (`> 0`: the face lies outside the true surface) for every exposed voxel face that is not in `skip`
+/// (`cell * 6 + dir`), taken from the nearest mesh triangle within `1.5 h` of the face centre whose normal agrees with the
 /// voxel face normal (`dot >= 0.3`). Faces without such a triangle are left out.
 pub fn free_face_normals(
     mesh: &PolyMesh,
     grid: &VoxelGrid,
     skip: &std::collections::HashSet<usize>,
-) -> std::collections::HashMap<usize, Vec3> {
+) -> std::collections::HashMap<usize, (Vec3, f64)> {
     use std::collections::HashMap;
     let h = grid.h;
     let tol = 1.5 * h;
@@ -366,23 +446,39 @@ pub fn free_face_normals(
             let fnrm = Vec3::new(dv[0] as f64, dv[1] as f64, dv[2] as f64);
             let fc = center + fnrm * (0.5 * h);
             let Some(list) = bins.get(&key(fc)) else { continue };
-            let mut best: Option<(f64, Vec3)> = None;
+            let mut best: Option<(f64, Vec3, f64)> = None;
             for &t in list {
                 let (a, b, c, n) = tris[t as usize];
                 if fnrm.dot(n) < 0.3 {
                     continue;
                 }
                 let dist = point_triangle_distance(fc, a, b, c);
-                if dist <= tol && best.is_none_or(|(bd, _)| dist < bd) {
-                    best = Some((dist, n));
+                if dist <= tol && best.is_none_or(|(bd, _, _)| dist < bd) {
+                    // signed offset of the voxel face centre from the true surface plane (> 0: face lies outside)
+                    best = Some((dist, n, (fc - a).dot(n)));
                 }
             }
-            if let Some((_, n)) = best {
-                out.insert(cell * 6 + d, n);
+            if let Some((_, n, off)) = best {
+                out.insert(cell * 6 + d, (n, off));
             }
         }
     }
     out
+}
+
+/// [`no_faces_message`] plus the extent of the analysed part, so a wrong coordinate (a part centred on the origin
+/// instead of starting at 0, mm vs m) is visible at once.
+pub fn no_faces_with_extent(mesh: &PolyMesh, what: &str, sel: &str, mesh_faces: usize, h: f64) -> String {
+    let mut s = no_faces_message(what, sel, mesh_faces, h);
+    let bb = mesh.aabb();
+    if bb.is_valid() {
+        let g = |v: f64| crate::fmt_g(v);
+        s.push_str(&format!(
+            ". Part extent: x {}..{}, y {}..{}, z {}..{} (model units; min_x/max_x/top/bottom are the faces at these ends)",
+            g(bb.min.x), g(bb.max.x), g(bb.min.y), g(bb.max.y), g(bb.min.z), g(bb.max.z)
+        ));
+    }
+    s
 }
 
 /// Actionable error text for a selector that produced no voxel boundary faces.

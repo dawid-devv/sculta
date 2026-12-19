@@ -7,15 +7,30 @@
 //! Accuracy is that of a pre-sizing check (voxel stair-steps on curved/sloped faces); the
 //! report states the robust p99 von Mises stress as the headline number and flags peaks.
 
+// The MCP tool schemas are large `json!` literals.
+#![recursion_limit = "256"]
+
 pub mod bc;
+pub mod buckling;
+pub mod design;
 pub mod element;
+pub mod frame;
 pub mod heatmap;
 pub mod loads;
 pub mod material;
 pub mod mcp;
 pub mod modal;
 pub mod multigrid;
+pub mod profiles;
+pub mod shell;
+pub mod shellgen;
 pub mod solver;
+pub mod tet10;
+pub mod tetfem;
+pub mod tetmesh;
+pub mod tetrefine;
+pub mod vtk;
+pub mod tetprecond;
 pub mod voxel;
 
 pub use heatmap::{heatmap_scale_mpa, render_deformed_png, render_stress_png, stress_heatmap_mesh};
@@ -26,7 +41,7 @@ use crate::bc::{face_nodes, parse_selector, select_boundary_faces, DIRS};
 use crate::loads::{assemble, Model};
 use crate::element::{von_mises, HexElement};
 use crate::solver::{solve_pcg_with, HexOperator};
-use crate::voxel::{voxelize, voxelize_parts, VoxelGrid};
+use crate::voxel::{voxelize, voxelize_frac, voxelize_parts, VoxelGrid};
 use sculta_core::math::Vec3;
 use sculta_core::{PolyMesh, Scene, Unit};
 use sculta_lang::{eval_script, Dialect};
@@ -138,6 +153,34 @@ impl Precond {
     }
 }
 
+/// Element form of the analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ElemKind {
+    /// Cubic voxel grid with 8-node hexahedra (default; fastest, stair-stepped on curved/sloped faces).
+    #[default]
+    Voxel,
+    /// Body-fitted quadratic tetrahedra (isosurface-stuffed BCC lattice, 10-node elements): smooth curved
+    /// surfaces, more accurate surface stresses, slower. Static analysis of a single part only.
+    Tet10,
+}
+
+impl ElemKind {
+    pub fn parse(s: &str) -> std::result::Result<ElemKind, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "voxel" | "hex" | "hex8" => Ok(ElemKind::Voxel),
+            "tet10" | "tet" | "tets" => Ok(ElemKind::Tet10),
+            o => Err(format!("unknown element form '{o}' (use voxel or tet10)")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ElemKind::Voxel => "voxel",
+            ElemKind::Tet10 => "tet10",
+        }
+    }
+}
+
 /// Analysis request. Coordinates in selectors and `voxel` use the part's model units;
 /// `force` is the total load in newtons, spread over the `load` faces by area.
 #[derive(Debug, Clone)]
@@ -154,6 +197,8 @@ pub struct FemOptions {
     pub loads: Vec<Load>,
     /// Density override in kg/m³ (needed for gravity with a `custom` material).
     pub density: Option<f64>,
+    /// Thermal expansion coefficient override in 1/K (needed for `custom` materials with thermal loads).
+    pub alpha: Option<f64>,
     /// Material preset id (see [`list_materials`]) or `custom` with explicit values.
     pub material: String,
     pub e_gpa: Option<f64>,
@@ -176,6 +221,19 @@ pub struct FemOptions {
     /// Parts of an assembly with their materials (see [`analyze_assembly`] and the script wrappers). Empty = the
     /// single part analysed with `material`.
     pub parts: Vec<PartSpec>,
+    /// Element form (default voxel). With `Tet10`, `voxel` is the BCC lattice spacing and `max_cells` budgets
+    /// the node count; modes and assemblies are not supported.
+    pub elem: ElemKind,
+    /// Also solve at 1.5x the spacing and report how far the peak stress and displacement move (mesh-convergence
+    /// check with a verdict). Single parts only; costs about 30 % extra for voxels.
+    pub converge: bool,
+    /// tet10 only: up to this many adaptive refinement cycles (solve, estimate the stress error per element,
+    /// bisect the worst ~30 % of the error, re-solve; stops early once the peak stress moves < 2 %). 0 = off.
+    pub adapt: usize,
+    /// Required safety factor for the design verdict (default 1.5).
+    pub required_sf: f64,
+    /// Tresca instead of von Mises for the design safety factor.
+    pub tresca: bool,
 }
 
 impl Default for FemOptions {
@@ -187,6 +245,7 @@ impl Default for FemOptions {
             force: [0.0; 3],
             loads: Vec::new(),
             density: None,
+            alpha: None,
             material: "steel".into(),
             e_gpa: None,
             poisson: None,
@@ -199,7 +258,43 @@ impl Default for FemOptions {
             cases: Vec::new(),
             modes: 0,
             parts: Vec::new(),
+            elem: ElemKind::Voxel,
+            converge: false,
+            adapt: 0,
+            required_sf: 1.5,
+            tresca: false,
         }
+    }
+}
+
+/// Mesh-convergence check: the same model solved at `h` and at the coarser `h_coarse` (1.5 x `h`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ConvergenceReport {
+    pub h_coarse: f64,
+    /// Change fine vs coarse in percent (positive = the finer mesh is higher).
+    pub umax_change_pct: f64,
+    pub vm_max_change_pct: f64,
+    pub vm_p99_change_pct: f64,
+    /// `stable` (< 5 %), `check` (5..15 %) or `singular?` (> 15 %, or a rising peak at stable displacement).
+    pub verdict: String,
+}
+
+impl ConvergenceReport {
+    fn compare(fine: &FemReport, coarse: &FemReport) -> ConvergenceReport {
+        let ch = |a: f64, b: f64| if b.abs() > 0.0 { 100.0 * (a - b) / b.abs() } else { 0.0 };
+        let peak = |r: &FemReport| r.vm_max_mpa.max(r.vm_surf_max_mpa);
+        let du = ch(fine.umax_mm, coarse.umax_mm);
+        let dmax = ch(peak(fine), peak(coarse));
+        let dp99 = ch(fine.vm_headline_mpa, coarse.vm_headline_mpa);
+        let worst = du.abs().max(dmax.abs());
+        let verdict = if worst > 15.0 || (dmax > 5.0 && du.abs() < 2.0 && dmax > 3.0 * du.abs()) {
+            "singular?"
+        } else if worst >= 5.0 {
+            "check"
+        } else {
+            "stable"
+        };
+        ConvergenceReport { h_coarse: coarse.h, umax_change_pct: du, vm_max_change_pct: dmax, vm_p99_change_pct: dp99, verdict: verdict.into() }
     }
 }
 
@@ -232,8 +327,11 @@ pub struct FemReport {
     pub poisson: f64,
     pub yield_mpa: f64,
     pub unit: String,
-    /// Voxel edge in model units.
+    /// Element form (`voxel` or `tet10`).
+    pub elem: String,
+    /// Voxel edge (or tet lattice spacing) in model units.
     pub h: f64,
+    /// Elements (voxel cells or tetrahedra).
     pub cells: usize,
     pub nodes: usize,
     pub dofs: usize,
@@ -279,6 +377,10 @@ pub struct FemReport {
     pub converged: bool,
     pub solve_ms: f64,
     pub warnings: Vec<String>,
+    /// Set with `converge`: the h vs 1.5 h comparison.
+    pub convergence: Option<ConvergenceReport>,
+    /// Design value outside the load/support zones, Tresca, required SF and mesh rules (single parts).
+    pub design: Option<design::DesignCheck>,
 }
 
 fn fmt_g(v: f64) -> String {
@@ -324,13 +426,24 @@ impl FemReport {
 
     /// Compact multi-line summary for agents.
     pub fn summary(&self) -> String {
-        let status = if !self.converged {
-            "FEM UNCONVERGED"
-        } else if self.safety_factor < 1.0 {
-            "FEM YIELD"
-        } else {
-            "FEM OK"
+        // Verdict first: the design verdict (outside the support/load zones, with the convergence and mesh rules)
+        // when there is one, else the plain p99 safety factor.
+        let (status, sf_head) = match (&self.design, self.converged) {
+            (_, false) => ("FEM UNCONVERGED".to_string(), self.safety_factor),
+            (Some(d), true) if d.verdict == "OK" && self.safety_factor < 1.0 => {
+                ("FEM CHECK (design OK, but p99 yields near a support/load: see design note)".to_string(), d.sf_design)
+            }
+            (Some(d), true) => (format!("FEM {}", d.verdict), d.sf_design),
+            (None, true) if self.safety_factor < 1.0 => ("FEM YIELD".to_string(), self.safety_factor),
+            (None, true) => ("FEM OK".to_string(), self.safety_factor),
         };
+        // A units mix-up makes every number meaningless: say so in the verdict, not only in a trailing warning.
+        let status = if self.warnings.iter().any(|w| w.starts_with("the script has no units(")) {
+            format!("{status} - UNITS? script has no units(...), metres assumed")
+        } else {
+            status
+        };
+        let req = self.design.as_ref().map_or(1.5, |d| d.required_sf);
         let u = &self.unit;
         let mat_label = if self.parts.is_empty() {
             format!("{} (E={}GPa nu={:.2} Re={}MPa)", self.material, fmt_g(self.e_gpa), self.poisson, fmt_g(self.yield_mpa))
@@ -338,7 +451,11 @@ impl FemReport {
             format!("assembly of {} parts", self.parts.len())
         };
         let mut s = format!(
-            "{status} {mat_label} h={}{u} cells={} dofs={} vox={:.1}% mass={}kg [{:.0}ms]\n",
+            "{status} | SF={} (req {}) | surface vm max={} MPa | u_max={}mm | {mat_label} h={}{u} cells={} dofs={} vox={:.1}% mass={}kg [{:.0}ms]\n",
+            fmt_g(sf_head),
+            fmt_g(req),
+            fmt_g(self.vm_surf_max_mpa),
+            fmt_g(self.umax_mm),
             fmt_g(self.h),
             self.cells,
             self.dofs,
@@ -389,6 +506,21 @@ impl FemReport {
             "  cg: {} it ({}) res={:.1e} eq_err={:.1e}",
             self.iterations, self.precond, self.rel_residual, self.equilibrium_error
         ));
+        if let Some(d) = &self.design {
+            s.push('\n');
+            s.push_str(&d.text(u));
+        }
+        if let Some(c) = &self.convergence {
+            s.push_str(&format!(
+                "\n  converge: h={} vs {}{u}: u_max {:+.1}% vm_max {:+.1}% p99 {:+.1}% -> {}",
+                fmt_g(self.h),
+                fmt_g(c.h_coarse),
+                c.umax_change_pct,
+                c.vm_max_change_pct,
+                c.vm_p99_change_pct,
+                c.verdict
+            ));
+        }
         for w in &self.warnings {
             s.push_str("\n  warn: ");
             s.push_str(w);
@@ -419,12 +551,18 @@ pub struct FemSolution {
     pub stress_surf: Vec<[f64; 6]>,
     /// Von Mises of `stress_surf` per element in Pa.
     pub vm_surf: Vec<f64>,
+    /// Tetrahedral model and nodal results (`Some` for `elem = tet10`; the voxel fields above are then empty
+    /// except `disp` (per node, metres), `stress`/`vm` (per element centre) and `stress_surf`/`vm_surf`).
+    pub tet: Option<tetfem::TetSolution>,
     pub report: FemReport,
 }
 
 impl FemSolution {
     /// Element stress (Pa) of the solid cell containing `p` (model units).
     pub fn stress_at(&self, p: Vec3) -> Option<[f64; 6]> {
+        if let Some(t) = &self.tet {
+            return t.nearest_node(p, false, 1.5 * t.mesh.h).map(|n| t.node_stress[n]);
+        }
         let (i, j, k) = self.grid.cell_coords_of(p);
         if !self.grid.is_solid_signed(i, j, k) {
             return None;
@@ -435,6 +573,9 @@ impl FemSolution {
 
     /// Displacement (m) of the mesh node nearest to `p` (model units), if within one cell.
     pub fn displacement_at(&self, p: Vec3) -> Option<[f64; 3]> {
+        if let Some(t) = &self.tet {
+            return t.nearest_node(p, false, t.mesh.h).map(|n| [self.disp[3 * n], self.disp[3 * n + 1], self.disp[3 * n + 2]]);
+        }
         let q = (p - self.grid.origin) / self.grid.h;
         let (i, j, k) = (q.x.round(), q.y.round(), q.z.round());
         if i < 0.0 || j < 0.0 || k < 0.0 {
@@ -455,6 +596,21 @@ impl FemSolution {
     /// Trilinearly interpolated displacement (m) at a point (model units) from the surrounding existing
     /// nodes (weights renormalised near the surface); zeros outside the grid.
     pub fn displacement_interp(&self, p: Vec3) -> [f64; 3] {
+        if let Some(t) = &self.tet {
+            let w = t.idw(p, true);
+            if w.is_empty() {
+                return t
+                    .nearest_node(p, false, 4.0 * t.mesh.h)
+                    .map_or([0.0; 3], |n| [self.disp[3 * n], self.disp[3 * n + 1], self.disp[3 * n + 2]]);
+            }
+            let mut acc = [0.0f64; 3];
+            for (n, wn) in w {
+                for (c, a) in acc.iter_mut().enumerate() {
+                    *a += wn * self.disp[3 * n + c];
+                }
+            }
+            return acc;
+        }
         let q = (p - self.grid.origin) / self.grid.h;
         let (bi, bj, bk) = (q.x.floor(), q.y.floor(), q.z.floor());
         let (fx, fy, fz) = (q.x - bi, q.y - bj, q.z - bk);
@@ -491,6 +647,13 @@ impl FemSolution {
 
     /// Surface-recovered von Mises (Pa) of the solid cell nearest to a surface point `p` (model units).
     pub fn vm_near(&self, p: Vec3) -> Option<f64> {
+        if let Some(t) = &self.tet {
+            let w = t.idw(p, true);
+            if w.is_empty() {
+                return t.nearest_node(p, true, 3.0 * t.mesh.h).map(|n| t.node_vm[n]);
+            }
+            return Some(w.iter().map(|&(n, wn)| wn * t.node_vm[n]).sum());
+        }
         let (ci, cj, ck) = self.grid.cell_coords_of(p);
         for r in 0..=2isize {
             let mut best: Option<(f64, usize)> = None;
@@ -538,6 +701,7 @@ fn resolve_material(opts: &FemOptions) -> Result<FemMaterial> {
             poisson: 0.3,
             yield_mpa: 0.0,
             density: 0.0,
+            alpha: 0.0,
         }
     } else {
         get_material(&opts.material).ok_or_else(|| {
@@ -560,6 +724,9 @@ fn resolve_material(opts: &FemOptions) -> Result<FemMaterial> {
     }
     if let Some(d) = opts.density {
         m.density = d;
+    }
+    if let Some(a) = opts.alpha {
+        m.alpha = a;
     }
     if !(m.e_gpa.is_finite() && m.e_gpa > 0.0) {
         return Err(FemError::Input("Young's modulus e_gpa must be > 0".into()));
@@ -590,7 +757,62 @@ pub fn analyze_cases(mesh: &PolyMesh, unit: Unit, opts: &FemOptions) -> Result<V
     if !opts.parts.is_empty() {
         return Err(FemError::Input("parts given: use analyze_assembly".into()));
     }
-    Ok(run_analysis(mesh, unit, opts, false, None)?.0)
+    let mut sols = run_analysis(mesh, unit, opts, false, None)?.0;
+    if opts.converge {
+        convergence_check(mesh, unit, opts, &mut sols)?;
+    }
+    design::design_checks(mesh, opts, &mut sols);
+    Ok(sols)
+}
+
+/// Solve again at about 1.5 x the spacing and attach the comparison to every case. A coarse grid that does not fit
+/// the geometry changes the modelled volume (a staircase, not discretisation error), so when its volume differs
+/// from the fine model's by more than 2 % a few neighbouring factors are tried and the best one is kept.
+fn convergence_check(mesh: &PolyMesh, unit: Unit, opts: &FemOptions, sols: &mut [FemSolution]) -> Result<()> {
+    let h = sols[0].report.h;
+    let vol0 = sols[0].report.voxel_volume_ratio;
+    let mut o = opts.clone();
+    o.converge = false;
+    o.max_cells = usize::MAX / 4;
+    let mut best: Option<(f64, Vec<FemSolution>)> = None;
+    let mut last_err = None;
+    for factor in [1.5, 1.25, 1.75, 1.4, 1.6, 2.0] {
+        o.voxel = Some(h * factor);
+        match run_analysis(mesh, unit, &o, false, None) {
+            Ok((coarse, _)) if coarse.len() == sols.len() => {
+                let dv = (coarse[0].report.voxel_volume_ratio - vol0).abs();
+                let better = best.as_ref().is_none_or(|(d, _)| dv < *d);
+                if better {
+                    best = Some((dv, coarse));
+                }
+                if dv < 0.02 {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match best {
+        Some((dv, coarse)) => {
+            for (f, c) in sols.iter_mut().zip(&coarse) {
+                f.report.convergence = Some(ConvergenceReport::compare(&f.report, &c.report));
+                if dv >= 0.02 {
+                    f.report.warnings.push(format!(
+                        "converge: the coarse model's volume differs by {:.1} % from the fine one (the grid does not fit the geometry); treat the verdict with care",
+                        dv * 100.0
+                    ));
+                }
+            }
+        }
+        None => {
+            let why = last_err.map_or_else(String::new, |e| format!(": {e}"));
+            for f in sols.iter_mut() {
+                f.report.warnings.push(format!("converge: the coarse solve failed{why}; refine or coarsen --voxel"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Bonded multi-part assembly with per-part materials on one shared voxel grid. `parts` are `(name, closed
@@ -601,6 +823,9 @@ pub fn analyze_cases(mesh: &PolyMesh, unit: Unit, opts: &FemOptions) -> Result<V
 pub fn analyze_assembly(parts: &[(String, PolyMesh)], unit: Unit, opts: &FemOptions) -> Result<(PolyMesh, Analysis)> {
     if parts.is_empty() {
         return Err(FemError::Input("assembly needs at least one part".into()));
+    }
+    if opts.converge {
+        return Err(FemError::Input("converge works on a single part, not on assemblies".into()));
     }
     if parts.len() >= u8::MAX as usize {
         return Err(FemError::Input(format!("too many parts ({}); at most {}", parts.len(), u8::MAX - 1)));
@@ -657,7 +882,11 @@ pub fn analyze_full(mesh: &PolyMesh, unit: Unit, opts: &FemOptions) -> Result<An
     if !opts.parts.is_empty() {
         return Err(FemError::Input("parts given: use analyze_assembly".into()));
     }
-    let (cases, modal) = run_analysis(mesh, unit, opts, true, None)?;
+    let (mut cases, modal) = run_analysis(mesh, unit, opts, true, None)?;
+    if opts.converge && !cases.is_empty() {
+        convergence_check(mesh, unit, opts, &mut cases)?;
+    }
+    design::design_checks(mesh, opts, &mut cases);
     Ok(Analysis { cases, modal })
 }
 
@@ -761,6 +990,28 @@ fn run_analysis(
         None => wall_of(mesh),
     };
 
+    if opts.elem == ElemKind::Tet10 {
+        if want_modal {
+            return Err(FemError::Input("elem tet10 supports static analysis only: modal analysis (modes) needs elem voxel".into()));
+        }
+        if assy.is_some() {
+            return Err(FemError::Input("elem tet10 supports a single part only: assemblies (parts) need elem voxel".into()));
+        }
+        let sols = tetfem::run_tet(&tetfem::TetInput {
+            mesh,
+            unit,
+            opts,
+            mat: &mat,
+            case_defs: &case_defs,
+            fix_sel,
+            wall_ref,
+            mesh_vol,
+            size,
+            t0,
+        })?;
+        return Ok((sols, None));
+    }
+
     // Voxel size.
     let h = match opts.voxel {
         Some(v) => {
@@ -782,9 +1033,24 @@ fn run_analysis(
             h_ideal.max(h_cap).max(h_grid)
         }
     };
+    // Cut cells (finite-cell volume fractions) are the default for one part; `SCULTA_FC=off` restores the
+    // plain cell-centre occupancy, `SCULTA_FC=SUB,MINFRAC` tunes the sub-sampling and the smallest kept fill.
+    let fc_cfg: Option<(usize, f64)> = match std::env::var("SCULTA_FC").ok().as_deref() {
+        Some("off" | "0") => None,
+        Some(v) => v.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).or(Some((8, 0.05))),
+        None => Some((8, 0.05)),
+    };
+    let mut frac_cells: Vec<f32> = Vec::new();
     let (grid, owner, overlaps) = match assy {
         Some(a) => voxelize_parts(&a.meshes, h).map_err(FemError::Mesh)?,
-        None => (voxelize(mesh, h).map_err(FemError::Mesh)?, Vec::new(), 0),
+        None => match fc_cfg {
+            Some((sub, thr)) => {
+                let (g, f) = voxelize_frac(mesh, h, sub, thr).map_err(FemError::Mesh)?;
+                frac_cells = f;
+                (g, Vec::new(), 0)
+            }
+            None => (voxelize(mesh, h).map_err(FemError::Mesh)?, Vec::new(), 0),
+        },
     };
     let n_cells = grid.solid_count();
     if overlaps > 0 {
@@ -798,6 +1064,13 @@ fn run_analysis(
             fmt_g(h)
         )));
     }
+    if unit == Unit::Meter && size.x.max(size.y).max(size.z) > 5.0 {
+        warnings.push(format!(
+            "the script has no units(...) so coordinates are metres: this part is {} m long (mass {} kg). If you meant millimetres put units(\"mm\") first; loads and stresses are wrong otherwise",
+            fmt_g(size.x.max(size.y).max(size.z)),
+            fmt_g(mesh_vol * s * s * s * 7800.0)
+        ));
+    }
     let through = min_dim / h;
     if through < 4.0 {
         warnings.push(format!(
@@ -810,7 +1083,7 @@ fn run_analysis(
             let rec = w / 3.0;
             let est = (mesh_vol / (rec * rec * rec)) as u64;
             warnings.push(format!(
-                "thin walls (~{} thick) have only {:.1} cells through them; stresses there are unreliable. Recommended voxel {} (~{} cells; raise max_cells to allow it)",
+                "thin walls (~{} thick, 1st-percentile ray thickness; facets next to holes can read thin) have only {:.1} cells through them; stresses there are unreliable. Recommended voxel {} (~{} cells; raise max_cells to allow it)",
                 fmt_g(w),
                 w / h,
                 fmt_g(rec),
@@ -818,7 +1091,12 @@ fn run_analysis(
             ));
         }
     }
-    let vox_ratio = n_cells as f64 * h * h * h / mesh_vol;
+    let vox_cells = if frac_cells.is_empty() {
+        n_cells as f64
+    } else {
+        grid.solid.iter().zip(&frac_cells).filter(|(s, _)| **s).map(|(_, f)| *f as f64).sum()
+    };
+    let vox_ratio = vox_cells * h * h * h / mesh_vol;
     if (vox_ratio - 1.0).abs() > 0.05 {
         warnings.push(format!(
             "voxel volume deviates {:+.1}% from the mesh; refine voxel for thin or curved features",
@@ -861,7 +1139,7 @@ fn run_analysis(
     if let Some(sel) = &fix_sel {
         fix_bs = select_boundary_faces(mesh, &grid, sel);
         if fix_bs.faces.is_empty() {
-            return Err(FemError::Model(bc::no_faces_message("fix", &opts.fix, fix_bs.mesh_faces, h)));
+            return Err(FemError::Model(bc::no_faces_with_extent(mesh, "fix", &opts.fix, fix_bs.mesh_faces, h)));
         }
         for &(cell, d) in &fix_bs.faces {
             let (i, j, k) = grid.cell_ijk(cell);
@@ -904,7 +1182,7 @@ fn run_analysis(
         let sel = parse_selector(&af.sel).map_err(|e| FemError::Input(format!("fix_axes: {e}")))?;
         let bs = select_boundary_faces(mesh, &grid, &sel);
         if bs.faces.is_empty() {
-            return Err(FemError::Model(bc::no_faces_message("fix_axes", &af.sel, bs.mesh_faces, h)));
+            return Err(FemError::Model(bc::no_faces_with_extent(mesh, "fix_axes", &af.sel, bs.mesh_faces, h)));
         }
         for &(cell, d) in &bs.faces {
             let (i, j, k) = grid.cell_ijk(cell);
@@ -997,7 +1275,17 @@ fn run_analysis(
     let e_pa_of = |pi: usize| part_mats[pi].e_gpa * 1e9;
     let e_ref = (0..part_mats.len()).map(e_pa_of).fold(0.0, f64::max);
     let h_m = h * s;
-    let elem_rho: Vec<f64> = elem_part.iter().map(|&p| part_mats[p as usize].density).collect();
+    // Cut cells carry only their filled volume: mass and thermal load scale with the fill fraction.
+    let elem_fill: Vec<f64> = elem_cell.iter().map(|&c| if frac_cells.is_empty() { 1.0 } else { frac_cells[c] as f64 }).collect();
+    let elem_rho: Vec<f64> = elem_part.iter().zip(&elem_fill).map(|(&p, f)| part_mats[p as usize].density * f).collect();
+    let elem_thermal: Vec<[f64; 3]> = elem_part
+        .iter()
+        .zip(&elem_fill)
+        .map(|(&p, f)| {
+            let m = &part_mats[p as usize];
+            [m.e_gpa * 1e9 * f, m.poisson, m.alpha]
+        })
+        .collect();
     // Radial bearing seats: u·r̂ = 0 about the Z axis, by a stiff penalty (100 · E·h, i.e. ~1 % leak).
     let radial: Vec<(u32, [f64; 3])> = (0..n_nodes)
         .filter(|&n| radial_node[n] && !fixed_node[n])
@@ -1010,6 +1298,13 @@ fn run_analysis(
     let mut op = HexOperator::new(&els[0].k, &elems, e_pa_of(0) * h_m, n_dofs)
         .with_threads(solver::default_threads(), solver::PARALLEL_MIN_ELEMS)
         .with_radial_constraints(radial, 1e2 * e_ref * h_m);
+    if assy.is_none() && !frac_cells.is_empty() {
+        op = op.with_materials(solver::ElemMaterials {
+            kes: vec![els[0].k.clone()],
+            set: vec![0u8; elems.len()],
+            scale: elem_cell.iter().map(|&c| e_pa_of(0) * h_m * frac_cells[c] as f64).collect(),
+        });
+    }
     if assy.is_some() {
         op = op.with_materials(solver::ElemMaterials {
             kes: els.iter().map(|e| e.k.clone()).collect(),
@@ -1156,11 +1451,16 @@ fn run_analysis(
         unit_m: s,
         density: mat.density,
         elem_density: Some(&elem_rho),
+        elem_thermal: Some(&elem_thermal),
+        elem_fill: &elem_fill,
+        elem_cell: &elem_cell,
     };
     let asm = assemble(&model, case_loads)?;
     warnings.extend(asm.warnings.iter().cloned());
-    let f = &asm.f;
+    let f_total: Vec<f64> = asm.f.iter().zip(&asm.f_thermal).map(|(a, b)| a + b).collect();
+    let f = &f_total;
     let n_loaded = asm.loaded_nodes;
+    let thermal = loads::thermal_field(case_loads);
     if op.has_radial_constraints() {
         let mz = asm.moment_nm[2];
         if mz.abs() > 1e-4 * asm.abs_sum * size.x.max(size.y).max(size.z) * s + 1e-9 {
@@ -1204,7 +1504,7 @@ fn run_analysis(
     for n in 0..n_nodes {
         for c in 0..3 {
             if fixed_dof[3 * n + c] {
-                reaction[c] += ku[3 * n + c];
+                reaction[c] += ku[3 * n + c] - asm.f_thermal[3 * n + c];
             }
         }
     }
@@ -1234,6 +1534,15 @@ fn run_analysis(
             let row = &el.s_center[r * 24..(r + 1) * 24];
             *out = sig_scale * row.iter().zip(ue.iter()).map(|(a, b)| a * b).sum::<f64>();
         }
+        if let Some(tf) = &thermal {
+            // sigma = D (eps - alpha dT I): subtract the free-expansion stress E alpha dT / (1 - 2 nu)
+            let pm = &part_mats[pi];
+            let dt = tf.at(grid.cell_center(elem_cell[e]).to_array());
+            let sth = pm.e_gpa * 1e9 * pm.alpha * dt / (1.0 - 2.0 * pm.poisson);
+            for v in sv.iter_mut().take(3) {
+                *v -= sth;
+            }
+        }
         vm.push(von_mises(&sv));
         stress.push(sv);
     }
@@ -1250,6 +1559,14 @@ fn run_analysis(
     let (stress_surf, vm_surf) =
         recover_surface(&grid, &cell_elem, &elem_cell, &stress, &vm, &free_normals);
     let ne = elems.len();
+    // Peak value: neighbour-confirmed surface value (single-part voxel analyses), see
+    // `confirmed_surface_vm`. `SCULTA_PEAK=raw` keeps the single-cell value (also reported as `peak_raw`).
+    let smooth_peak = assy.is_none() && std::env::var("SCULTA_PEAK").map_or(true, |v| v != "raw");
+    let vm_surf_s: Vec<f64> = if smooth_peak {
+        (0..ne).map(|e| voxel::confirmed_surface_vm(&grid, &cell_elem, &elem_cell, &vm_surf, e)).collect()
+    } else {
+        vm_surf.clone()
+    };
     struct PartStats {
         cells: usize,
         p50: f64,
@@ -1273,7 +1590,8 @@ fn run_analysis(
         let vs: Vec<f64> = idx.iter().map(|&e| vm_surf[e]).collect();
         let argmax = |a: &[f64]| a.iter().enumerate().fold((0usize, 0.0f64), |acc, (i, &x)| if x > acc.1 { (i, x) } else { acc });
         let (i1, vmax_cell) = argmax(&v);
-        let (i2, vmax) = argmax(&vs);
+        let vs_s: Vec<f64> = idx.iter().map(|&e| vm_surf_s[e]).collect();
+        let (i2, vmax) = argmax(&vs_s);
         let (p99_cell, p99_surf) = (percentile(&v, 0.99), percentile(&vs, 0.99));
         let p99 = p99_cell.max(p99_surf);
         let yield_pa = part_mats[pi].yield_mpa * 1e6;
@@ -1374,6 +1692,7 @@ fn run_analysis(
         poisson: part_mats[worst].poisson,
         yield_mpa: part_mats[worst].yield_mpa,
         unit: unit.symbol().to_string(),
+        elem: "voxel".into(),
         h,
         cells: n_cells,
         nodes: n_nodes,
@@ -1417,6 +1736,8 @@ fn run_analysis(
         converged: cg.converged,
         solve_ms: now_ms() - t_case,
         warnings,
+        convergence: None,
+        design: None,
     };
     outs.push((u, stress, vm, stress_surf, vm_surf, report));
     }
@@ -1427,7 +1748,7 @@ fn run_analysis(
     for (i, (disp, stress, vm, stress_surf, vm_surf, report)) in outs.into_iter().enumerate() {
         let (grid, cell_elem, elem_cell, node_map, node_grid) =
             if i == last { tail.take() } else { tail.clone() }.expect("grid data is kept until the last case");
-        sols.push(FemSolution { grid, unit, cell_elem, elem_cell, node_map, node_grid, disp, stress, vm, stress_surf, vm_surf, report });
+        sols.push(FemSolution { grid, unit, cell_elem, elem_cell, node_map, node_grid, disp, stress, vm, stress_surf, vm_surf, tet: None, report });
     }
     Ok((sols, modal_sol))
 }
@@ -1463,6 +1784,7 @@ impl ModalSolution {
             vm: vec![0.0; ne],
             stress_surf: vec![[0.0; 6]; ne],
             vm_surf,
+            tet: None,
             report,
         })
     }
@@ -1487,6 +1809,7 @@ impl FemReport {
             poisson: 0.0,
             yield_mpa: 0.0,
             unit: String::new(),
+            elem: "voxel".into(),
             h: 0.0,
             cells: 0,
             nodes: 0,
@@ -1520,6 +1843,8 @@ impl FemReport {
             converged: true,
             solve_ms: 0.0,
             warnings: Vec::new(),
+            convergence: None,
+            design: None,
         }
     }
 }
@@ -1657,8 +1982,10 @@ fn percentile(v: &[f64], p: f64) -> f64 {
 ///
 /// For every exposed face of an element the stress tensor (per Voigt component) is extrapolated
 /// along the inward direction from the cell centre `σ_c` and the next cell inward `σ_n`:
-/// `σ_surf = 1.5 σ_c − 0.5 σ_n` (the surface lies half a cell from the centre, the neighbour one cell
-/// further in). With an empty neighbour (thin wall) the cell value is used. An element with several
+/// `σ_surf = σ_c + t (σ_c − σ_n)`, where `t` is the distance from the cell centre to the TRUE surface along
+/// the face axis in cells (0.5 for a voxel face lying on the surface; the offset to the nearest CAD triangle
+/// corrects it for cut cells and staircase steps, clamped to −0.25…1). With an empty neighbour (thin wall) the
+/// cell value is used. An element with several
 /// exposed faces takes the face with the largest von Mises stress — the conservative choice, since a
 /// strength check cares about the worst surface point and a corner cell touches several surfaces.
 /// Interior elements keep their cell value. The cell-centre fields are left unchanged.
@@ -1668,7 +1995,7 @@ pub fn recover_surface(
     elem_cell: &[usize],
     stress: &[[f64; 6]],
     vm: &[f64],
-    free_normals: &std::collections::HashMap<usize, Vec3>,
+    free_normals: &std::collections::HashMap<usize, (Vec3, f64)>,
 ) -> (Vec<[f64; 6]>, Vec<f64>) {
     let mut out = stress.to_vec();
     let mut out_vm = vm.to_vec();
@@ -1682,13 +2009,23 @@ pub fn recover_surface(
             }
             let (oi, oj, ok) = (i - dv[0], j - dv[1], k - dv[2]);
             let mut sv = stress[e];
+            let geo = free_normals.get(&(c * 6 + d));
             if grid.is_solid_signed(oi, oj, ok) {
                 let o = cell_elem[grid.cell_index(oi as usize, oj as usize, ok as usize)] as usize;
+                // distance (in cells) from the cell centre to the true surface along the face axis: 0.5 for a
+                // voxel face on the surface; cut cells put the surface closer to / farther from the centre
+                let t = match geo {
+                    Some((n, off)) => {
+                        let cosa = n.dot(Vec3::new(dv[0] as f64, dv[1] as f64, dv[2] as f64)).max(0.3);
+                        (0.5 - off / (cosa * grid.h)).clamp(-0.25, 1.0)
+                    }
+                    _ => 0.5,
+                };
                 for (a, b) in sv.iter_mut().zip(stress[o].iter()) {
-                    *a = 1.5 * *a - 0.5 * b;
+                    *a += t * (*a - b);
                 }
             }
-            if let Some(n) = free_normals.get(&(c * 6 + d)) {
+            if let Some((n, _)) = geo {
                 sv = project_tangential(&sv, n.to_array());
             }
             let v = von_mises(&sv);
@@ -1828,9 +2165,10 @@ fn script_part(src: &str, part: Option<&str>, roots: &[std::path::PathBuf]) -> R
             [one] => one.clone(),
             _ => {
                 return Err(FemError::Input(format!(
-                    "script has {} parts ({}); choose one with part, or analyse several bonded with parts",
+                    "script has {} parts ({}); pass part:\"NAME\" to pick one (e.g. part:\"{}\"), or parts:[{{name,mat}}] to analyse several bonded. Prefix helper solids with _ (_tmp = ...) so they are not parts",
                     names.len(),
-                    names.join(", ")
+                    names.join(", "),
+                    names.last().map(String::as_str).unwrap_or("NAME")
                 )))
             }
         },
@@ -1841,6 +2179,24 @@ fn script_part(src: &str, part: Option<&str>, roots: &[std::path::PathBuf]) -> R
         .as_ref()
         .clone();
     Ok((mesh, scene.unit, name))
+}
+
+/// Largest single-cell surface von Mises (MPa) of a solution, before the neighbour-confirmed value that the report's
+/// `vm_surf_max_mpa` uses for voxel analyses. Equal to `vm_surf_max_mpa` on tet and shell results.
+pub fn peak_raw_mpa(sol: &FemSolution) -> f64 {
+    if sol.tet.is_some() || sol.vm_surf.is_empty() {
+        return sol.report.vm_surf_max_mpa;
+    }
+    sol.vm_surf.iter().copied().fold(0.0f64, f64::max) / 1e6
+}
+
+/// The report as JSON with the extra key `peak_raw` (see [`peak_raw_mpa`]).
+pub fn report_json(sol: &FemSolution) -> serde_json::Value {
+    let mut v = serde_json::to_value(&sol.report).unwrap_or(serde_json::Value::Null);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("peak_raw".into(), serde_json::json!(peak_raw_mpa(sol)));
+    }
+    v
 }
 
 /// The case with the lowest safety factor; unconverged cases rank before converged ones. `None` for an empty slice.

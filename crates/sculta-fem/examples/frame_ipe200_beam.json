@@ -1,0 +1,4 @@
+{"unit": "mm", "material": "steel", "section": "IPE200", "buckling": 2, "max_element": 200,
+ "points": [[0, 0, 0], [2000, 0, 0], [4000, 0, 0]],
+ "supports": [{"at": [0, 0, 0], "dofs": "xyz rx"}, {"at": [4000, 0, 0], "dofs": "yz rx"}],
+ "loads": [{"at": [2000, 0, 0], "force": [0, 0, -20000], "z_a": "top"}]}

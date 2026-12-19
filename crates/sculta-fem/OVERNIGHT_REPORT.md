@@ -1,8 +1,8 @@
 # sculta-fem – Nachtbericht
 
-**Stand:** Branch `feat/sculta-fem`, **nichts committet** (alles liegt als ungetrackte/geänderte Dateien im Arbeitsverzeichnis: `crates/sculta-fem/`, `contribute/sculta-fem.md`, kleine Änderungen in `Cargo.toml`, `Cargo.lock`, `contribute/README.md`). `clippy` und das Target `wasm32` waren nicht installiert, diese Prüfungen wurden **nicht** ausgeführt (der Code ist nur „per Auge" clippy-sauber). Keine Warnungen im `rustc`-Build.
+> **Historischer Bericht der ersten Nacht (Stand Commit 57c47d1).** Der aktuelle Hauptbericht mit Bedienung, Genauigkeit, Grenzen und offenen Punkten ist `BERICHT_NACHT2.md`; Zahlen in diesem Dokument, die dort abweichen (Kerben, Rohrdruck, Welle, Tool-Anzahl), sind überholt.
 
-**Letzter Testlauf:** `cargo test -p sculta-fem --release`: **44 bestanden, 0 fehlgeschlagen**. Debug-Lauf: 34 bestanden, 0 fehlgeschlagen, 10 bewusst übersprungen (große Modelle, nur im Release-Build sinnvoll). `cargo build` für den ganzen Workspace: grün.
+**Stand damals:** 44 Tests grün, zwei MCP-Tools. Inzwischen: 142 Tests, vier Tools (`fem_check`, `fem_materials`, `fem_frame`, `fem_shell`), clippy und `wasm32` geprüft (siehe Hauptbericht).
 
 ## Was sculta-fem jetzt kann
 
@@ -10,12 +10,12 @@ Ein optionales Zusatz-Crate in reinem Rust (keine neuen Abhängigkeiten, nicht i
 
 - **Statische Festigkeit:** Das Teil wird in Würfelzellen (Voxel) zerlegt und linear-elastisch gerechnet (Hexaeder-Elemente, matrixfreier CG-Löser mit Mehrgitter-Vorkonditionierer, mehrere Threads). Ergebnis: Verschiebung, von-Mises-Spannung (Median, p99, Maximum, auch an der Oberfläche) und **Sicherheitsfaktor SF = Streckgrenze / p99**. Exit-Code 3, wenn SF < 1.
 - **Lasten und Lager:** Kraft (Summe in N), Druck, Drehmoment, Eigengewicht; Einspannung ganzer Flächen oder nur einzelner Achsen, dazu **radiale Lagersitze** (Welle darf sich drehen und gleiten). Flächen werden per Selektor gewählt (`min_x`, `top`, `x<V`, `r<V`, `a&b`, `a|b`, `!a`).
-- **Oberflächen- und Kerbspannungen:** Die Spannung wird zur Oberfläche hin extrapoliert (dort versagen Bauteile) und an freien Flächen korrigiert. Kerben und Löcher werden dadurch auf etwa 5–7 % genau (siehe Regeln unten).
+- **Oberflächen- und Kerbspannungen:** Die Spannung wird zur Oberfläche hin extrapoliert (dort versagen Bauteile) und an freien Flächen korrigiert. Kerben und Löcher werden dadurch auf etwa 5–7 % genau (damals; mit Cut Cells inzwischen ≈ 1 % bei feinem Netz, siehe Hauptbericht).
 - **Eigenfrequenzen und kritische Drehzahl (neu):** `--modes N` liefert die untersten N Eigenfrequenzen in Hz, effektive Masse je Richtung, Art der Schwingung (Biegung, Axial, Torsion) und `n = 60·f1` als kritische Drehzahl. Ohne Lasten und Lager rechnet es frei-frei und listet Starrkörperbewegungen auf. Bild der Schwingform mit `--mode-png K out.png`.
 - **Baugruppen mit mehreren Werkstoffen (neu):** `--part bracket:pla --part pin:steel` rechnet mehrere Teile verklebt (verbundene Knoten) mit eigenen Werkstoffen auf einem gemeinsamen Gitter. Ausgabe je Teil (p99, Maximum, SF) und das schwächste Teil bestimmt das Ergebnis. Selektoren lassen sich auf ein Teil einschränken: `part:pin:z>12.9`.
 - **Lastfälle:** mehrere Lastfälle (`--case`) auf demselben Modell, Gitter und Löser werden wiederverwendet; Ausgabe je Fall plus schlechtester SF.
 - **Bilder:** Heatmap der Spannung (`--heatmap`), verformte Form (`--deformed`, auf ca. 5 % der Diagonale skaliert), Schwingform (`--mode-png`); Ansichten iso, quad, front, top …
-- **Für Agenten:** Kommandozeile `sculta-fem run …` und ein MCP-Server (`sculta-fem mcp`) mit nur zwei Tools (`fem_check`, `fem_materials`, zusammen ca. 650 Token). Fehler sind kurze, klare Meldungen (Selektor trifft nichts, Teil schwebt, Last verschwindet …). Werkstoffe: Stahl-Sorten, Edelstahl, Aluminium, Titan, PLA, PETG, ABS, PA12 oder frei (`custom`).
+- **Für Agenten:** Kommandozeile `sculta-fem run …` und ein MCP-Server (`sculta-fem mcp`) mit nur zwei Tools (damals nur `fem_check`, `fem_materials`, ca. 650 Token). Fehler sind kurze, klare Meldungen (Selektor trifft nichts, Teil schwebt, Last verschwindet …). Werkstoffe: Stahl-Sorten, Edelstahl, Aluminium, Titan, PLA, PETG, ABS, PA12 oder frei (`custom`).
 
 ## Validierung (alle Phasen, Release-Build)
 
@@ -92,11 +92,11 @@ target/release/sculta-fem run crates/sculta-fem/examples/shaft.sculta --mat c45 
 
 Für Eigenfrequenzen einfach `--modes 4` anhängen (ohne Lasten reicht `--fix …`), für Baugruppen `--part NAME:WERKSTOFF` mehrfach angeben. Details und alle Befehle: `contribute/sculta-fem.md` (§4) und `crates/sculta-fem/README.md`.
 
-## Offene nächste Schritte
+## Offene nächste Schritte (Stand erste Nacht; erledigt oder fortgeführt im Hauptbericht)
 
-1. **Integration in den Haupt-`sculta-mcp`** hinter einem optionalen Feature (heute eigener Server `sculta-fem mcp`).
-2. **WASM-Prüfung:** der Code vermeidet Threads auf `wasm32` und ist darauf ausgelegt, wurde aber nicht gebaut (Target nicht installiert); ebenso fehlt ein `clippy`-Lauf.
-3. **Tetraeder (TET10) oder Cut-Cell-Korrektur** für schärfere Kerben ohne Treppenstufen.
-4. **Kontakt** zwischen Baugruppenteilen (Bolzen in Bohrung, Spiel, Schraubenvorspannung).
-5. **Ermüdungsnachweis nach DIN 743** (Kerbwirkung, Oberfläche, Größeneinfluss) auf den Spannungsergebnissen der Welle.
-6. Lineares **Beulen**, Rotordynamik (Kreisel, Lagersteifigkeit, aufgesetzte Massen) für echte kritische Drehzahlen, orthotropes Druckmodell für FDM-Teile, mehrfädiger V-Zyklus.
+1. Integration in den Haupt-`sculta-mcp` hinter einem optionalen Feature – weiter offen.
+2. WASM-Prüfung und `clippy` – erledigt (Bibliothek baut für `wasm32`, clippy sauber bis auf `tests/adapt.rs`).
+3. Tetraeder (TET10) und Cut-Cell-Korrektur – erledigt; adaptive Verfeinerung unfertig.
+4. Kontakt zwischen Baugruppenteilen – offen.
+5. Ermüdungsnachweis nach DIN 743 – offen.
+6. Lineares Beulen – für Rahmen erledigt (inkl. Kippen); Rotordynamik, orthotropes Druckmodell, mehrfädiger V-Zyklus offen.

@@ -4,7 +4,7 @@
 
 use sculta_fem::{
     analyze_script_cases_with_roots, cases_summary, heatmap_scale_mpa, list_materials, mcp, render_deformed_png,
-    render_stress_png, AxisFix, FemError, FemOptions, FemSolution, Load, LoadCase, Precond,
+    render_stress_png, AxisFix, ElemKind, FemError, FemOptions, FemSolution, Load, LoadCase, Precond,
 };
 use std::io::Read;
 use std::process;
@@ -43,8 +43,10 @@ const HELP: &str = "sculta-fem: linear-elastic strength pre-check for Sculta par
 USAGE:
   sculta-fem run <script.sculta|-> --fix SEL (--load SEL --force fx,fy,fz | --pressure ... | --torque ... | --gravity ...) [options]
   sculta-fem run <script.sculta|-> --modes N [--fix SEL] [options]      natural frequencies (no loads needed)
+  sculta-fem frame <spec.json|-|'{json}'> [--json]   beam/frame check of a 3D polyline (no script needed; JSON key buckling: N adds linear buckling factors)
+  sculta-fem shell <spec.json|-|'{json}'> [--json]   thin plates / sheet metal (MITC4 shell); give nodes+quads or a generated mesh (type plate|cylinder|profile) with supports/loads on edge sets (x0, x1, face, ...)
   sculta-fem materials
-  sculta-fem mcp [--root DIR]...   stdio MCP server (tools fem_check, fem_materials);
+  sculta-fem mcp [--root DIR]...   stdio MCP server (tools fem_check, fem_materials, fem_frame, fem_shell);
                                    SCULTA_MCP_ROOT=DIR[:DIR] also limits file access
 
 OPTIONS (run):
@@ -56,15 +58,25 @@ OPTIONS (run):
   --torque SEL:Tx,Ty,Tz[@x,y,z]  torque in N*m on SEL about the axis point (default: SEL centroid)
   --gravity gx,gy,gz self-weight acceleration in m/s2, e.g. 0,0,-9.81 (needs material density)
   --density RHO      density override in kg/m3 (custom material)
+  --delta-t DT[:gx,gy,gz[,gr]][@x,y,z]  thermal load: K, plus linear field g.(p-at) and radial gr*r (K per model unit)
+  --alpha A          thermal expansion override in 1/K (presets have one; see fem_materials)
   Selectors also accept coordinate tests x<V .. z>V and radial tests r<V r>V (distance from the Z axis), rx<V ry>V
-  (X / Y axis); a face matches only if EVERY vertex satisfies the bound (strict)
+  (X / Y axis), near(x,y,z,r) (faces with all vertices within r of the point) and box(x0,y0,z0,x1,y1,z1);
+  a face matches only if EVERY vertex satisfies the bound (strict)
   --part NAME[:MAT]  part to analyse (default: the only part). Repeat it (or add :MAT) to analyse several parts
                      bonded together with their own materials; selectors may be restricted with part:NAME:SEL
   --mat ID           material preset (see `sculta-fem materials`) or `custom` [steel]
   --e-gpa X          override Young's modulus (GPa)
   --nu X             override Poisson ratio
   --yield-mpa X      override yield strength (MPa)
-  --voxel H          voxel edge in model units (default: automatic)
+  --required-sf X    required safety factor of the design verdict [1.5]
+  --criterion C      vm (default) | tresca for the design safety factor
+  --converge         also solve at 1.5x h and report the change + verdict (stable | check | singular?)
+  --elem E           element form: voxel (fast, default) | tet10 (body-fitted quadratic tetrahedra: smooth curved
+                     surfaces and surface stresses, several times slower; single part, static cases only)
+  --adapt N          tet10 only: up to N adaptive refinement cycles (solve, estimate stress error, bisect the worst
+                     elements, re-solve; stops when the surface peak moves < 2 %) [0 = off]
+  --voxel H          voxel edge (tet10: lattice spacing) in model units (default: automatic)
   --max-cells N      solid-cell budget for the automatic voxel size [60000]
   --tol T            relative CG residual target [1e-7]
   --modes N          lowest N vibration modes (Hz, effective mass, direction); needs density. With no loads: modal only
@@ -74,6 +86,7 @@ OPTIONS (run):
   --case NAME        start a load case; later --load/--force/--pressure/--torque/--gravity belong to it
                      (flags before the first --case are common to all cases); prints one block per case + worst SF
   --deformed OUT.png displaced shape (auto-scaled to ~5% of the bbox diagonal), coloured like --heatmap
+  --vtk OUT.vtk      legacy ASCII VTK (mesh, displacement, von Mises) for ParaView; worst case
   --heatmap out.png  write a von Mises heatmap PNG
   --view VIEW        heatmap view: iso|quad|front|back|right|left|top [iso]
   --size PX          heatmap image size [768]
@@ -106,6 +119,7 @@ fn run(args: &[String]) -> Result<i32, CliErr> {
     let mut part_args: Vec<String> = Vec::new();
     let mut heatmap: Option<String> = None;
     let mut deformed: Option<String> = None;
+    let mut vtk: Option<String> = None;
     // Per-case `--load`/`--force` pairs (index = case); flags after `--case NAME` belong to that case.
     let mut case_lf: Vec<(Option<String>, Option<[f64; 3]>)> = Vec::new();
     let mut view = "iso".to_string();
@@ -140,11 +154,12 @@ fn run(args: &[String]) -> Result<i32, CliErr> {
                     None => force = Some(v),
                 }
             }
-            "--pressure" | "--torque" | "--gravity" => {
+            "--pressure" | "--torque" | "--gravity" | "--delta-t" => {
                 let v = take(args, &mut i, a)?;
                 let l = match a {
                     "--pressure" => Load::parse_pressure(v),
                     "--torque" => Load::parse_torque(v),
+                    "--delta-t" => Load::parse_thermal(v),
                     _ => Load::parse_gravity(v),
                 }
                 .map_err(CliErr::usage)?;
@@ -154,6 +169,7 @@ fn run(args: &[String]) -> Result<i32, CliErr> {
                 }
             }
             "--density" => opts.density = Some(num(take(args, &mut i, a)?, a)?),
+            "--alpha" => opts.alpha = Some(num(take(args, &mut i, a)?, a)?),
             "--part" => part_args.push(take(args, &mut i, a)?.to_string()),
             "--mat" => opts.material = take(args, &mut i, a)?.to_string(),
             "--e-gpa" => opts.e_gpa = Some(num(take(args, &mut i, a)?, a)?),
@@ -174,9 +190,21 @@ fn run(args: &[String]) -> Result<i32, CliErr> {
                 let k: usize = k.parse().map_err(|_| CliErr::usage(format!("--mode-png: '{k}' is not a mode number")))?;
                 mode_png = Some((k, take(args, &mut i, a)?.to_string()));
             }
+            "--converge" => opts.converge = true,
+            "--required-sf" => opts.required_sf = num(take(args, &mut i, a)?, a)?,
+            "--criterion" => {
+                opts.tresca = match take(args, &mut i, a)? {
+                    "vm" | "von_mises" => false,
+                    "tresca" => true,
+                    o => return Err(CliErr::usage(format!("--criterion '{o}' (vm|tresca)"))),
+                }
+            }
             "--tol" => opts.tol = num(take(args, &mut i, a)?, a)?,
+            "--adapt" => opts.adapt = take(args, &mut i, a)?.parse::<usize>().map_err(|_| CliErr::usage("--adapt expects a whole number".to_string()))?,
+            "--elem" => opts.elem = ElemKind::parse(take(args, &mut i, a)?).map_err(CliErr::usage)?,
             "--precond" => opts.precond = Precond::parse(take(args, &mut i, a)?).map_err(CliErr::usage)?,
             "--heatmap" => heatmap = Some(take(args, &mut i, a)?.to_string()),
+            "--vtk" => vtk = Some(take(args, &mut i, a)?.to_string()),
             "--deformed" => deformed = Some(take(args, &mut i, a)?.to_string()),
             "--view" => view = take(args, &mut i, a)?.to_string(),
             "--size" => {
@@ -234,7 +262,7 @@ fn run(args: &[String]) -> Result<i32, CliErr> {
     }
     if opts.cases.is_empty() && opts.load.is_empty() && opts.loads.is_empty() && opts.modes == 0 {
         return Err(CliErr::usage(
-            "no loads: give --load SEL --force fx,fy,fz and/or --pressure, --torque, --gravity (or --modes N for a vibration analysis)",
+            "no loads: give --load SEL --force fx,fy,fz and/or --pressure, --torque, --gravity, --delta-t (or --modes N for a vibration analysis)",
         ));
     }
     if mode_png.is_some() && opts.modes == 0 {
@@ -259,11 +287,11 @@ fn run(args: &[String]) -> Result<i32, CliErr> {
     let sol: &FemSolution = sculta_fem::worst_case(&sols).ok_or_else(|| CliErr::usage("no solution".to_string()))?;
     let multi = sols.len() > 1;
     if json {
-        let reports: Vec<_> = sols.iter().map(|s| &s.report).collect();
+        let reports: Vec<_> = sols.iter().map(sculta_fem::report_json).collect();
         let s = if multi {
             serde_json::to_string_pretty(&reports)
         } else {
-            serde_json::to_string_pretty(&sol.report)
+            serde_json::to_string_pretty(&sculta_fem::report_json(sol))
         }
         .map_err(|e| CliErr::runtime(e.to_string()))?;
         println!("{s}");
@@ -277,6 +305,12 @@ fn run(args: &[String]) -> Result<i32, CliErr> {
         std::fs::write(&path, png).map_err(|e| CliErr::runtime(format!("writing {path}: {e}")))?;
         if !json {
             println!("heatmap: {path}{which} (0..{:.1} MPa blue->red)", heatmap_scale_mpa(sol, scale_mpa));
+        }
+    }
+    if let Some(path) = vtk {
+        sculta_fem::vtk::write_vtk(sol, &path).map_err(|e| CliErr::runtime(format!("writing {path}: {e}")))?;
+        if !json {
+            println!("vtk: {path}{which}");
         }
     }
     if let Some(path) = deformed {
@@ -354,14 +388,54 @@ fn run_modal(
 }
 
 fn materials() -> i32 {
-    println!("{:<12} {:>7} {:>5} {:>9} {:>8}  label", "id", "E[GPa]", "nu", "Re[MPa]", "rho");
+    println!("{:<12} {:>7} {:>5} {:>9} {:>8} {:>9}  label", "id", "E[GPa]", "nu", "Re[MPa]", "rho", "alpha[1/K]");
     for m in list_materials() {
         println!(
-            "{:<12} {:>7.1} {:>5.2} {:>9.0} {:>8.0}  {}",
-            m.id, m.e_gpa, m.poisson, m.yield_mpa, m.density, m.label
+            "{:<12} {:>7.1} {:>5.2} {:>9.0} {:>8.0} {:>9.1e}  {}",
+            m.id, m.e_gpa, m.poisson, m.yield_mpa, m.density, m.alpha, m.label
         );
     }
     OK
+}
+
+/// Spec text of `frame` / `shell`: a file, `-` for stdin or inline `{..}` JSON; plus the `--json` flag.
+fn read_spec(args: &[String], what: &str) -> Result<(String, bool), CliErr> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let src = args.iter().find(|a| *a != "--json").ok_or_else(|| CliErr::usage(format!("{what} needs a JSON spec (file, '-' for stdin, or inline {{..}})")))?;
+    let text = if src == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| CliErr::runtime(format!("reading stdin: {e}")))?;
+        s
+    } else if src.trim_start().starts_with('{') {
+        src.clone()
+    } else {
+        std::fs::read_to_string(src).map_err(|e| CliErr::runtime(format!("reading {src}: {e}")))?
+    };
+    Ok((text, json_out))
+}
+
+fn print_report<T: serde::Serialize>(rep: &T, summary: String, json_out: bool) -> Result<(), CliErr> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(rep).map_err(|e| CliErr::runtime(e.to_string()))?);
+    } else {
+        println!("{summary}");
+    }
+    Ok(())
+}
+
+/// `sculta-fem frame <file|-|inline json> [--json]`: 1-D beam/frame analysis.
+fn frame_cmd(args: &[String]) -> Result<(), CliErr> {
+    let (text, json_out) = read_spec(args, "frame")?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| CliErr::usage(format!("invalid JSON: {e}")))?;
+    let rep = sculta_fem::frame::analyze_frame_json(&v).map_err(|e| CliErr::runtime(e.to_string()))?;
+    print_report(&rep, rep.summary(), json_out)
+}
+
+/// `sculta-fem shell <file|-|inline json> [--json]`: linear-static shell analysis of plates / sheet metal.
+fn shell_cmd(args: &[String]) -> Result<(), CliErr> {
+    let (text, json_out) = read_spec(args, "shell")?;
+    let rep = sculta_fem::shell::solve_shell_json(&text)?;
+    print_report(&rep, rep.summary(), json_out)
 }
 
 fn main() {
@@ -372,6 +446,20 @@ fn main() {
             OK
         }
         Some("materials") => materials(),
+        Some("frame") => match frame_cmd(&args[1..]) {
+            Ok(()) => OK,
+            Err(e) => {
+                eprintln!("error: {}", e.message);
+                e.code
+            }
+        },
+        Some("shell") => match shell_cmd(&args[1..]) {
+            Ok(()) => OK,
+            Err(e) => {
+                eprintln!("error: {}", e.message);
+                e.code
+            }
+        },
         Some("mcp") => {
             let roots = sculta_core::fs_roots::parse_mcp_root_args(
                 &args[1..],

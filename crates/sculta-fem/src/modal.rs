@@ -379,7 +379,16 @@ pub fn lobpcg(
                 kn += kxj[i] * kxj[i];
                 mn += mx * mx;
             }
-            let scale = kn.sqrt().max(lam[j].abs() * mn.sqrt()).max(1e-3 * lam_ref * mn.sqrt()).max(1e-300);
+            // A rigid-body mode (eigenvalue 0 up to round-off, e.g. a free rotation about the shaft axis) has no
+            // meaningful relative residual: its Rayleigh quotient wanders around 0 and the generic floor can never
+            // be met. It counts as converged once `K x` is small against the elastic scale `lam_ref`.
+            let rigid_like = lam[j].abs() <= 1e-5 * lam_ref;
+            let scale = if rigid_like {
+                lam_ref * mn.sqrt()
+            } else {
+                kn.sqrt().max(lam[j].abs() * mn.sqrt()).max(1e-3 * lam_ref * mn.sqrt())
+            }
+            .max(1e-300);
             res[j] = rn.sqrt() / scale;
             if j < n_conv {
                 worst = worst.max(res[j]);
@@ -495,7 +504,7 @@ pub fn compute(inp: &ModalInput<'_>) -> ModalOutput {
     let nm = raw.lambda.len();
     // Rigid-body modes: eigenvalue negligible against the highest converged one.
     let lam_top = raw.lambda[(want.min(nm)).saturating_sub(1)].max(0.0);
-    let rigid: Vec<bool> = raw.lambda.iter().map(|&l| l <= 1e-6 * lam_top).collect();
+    let rigid: Vec<bool> = raw.lambda.iter().map(|&l| l <= 1e-5 * lam_top).collect();
     let mut order: Vec<usize> = (0..nm).filter(|&i| rigid[i]).collect();
     order.extend((0..nm).filter(|&i| !rigid[i]).take(inp.n_modes));
 

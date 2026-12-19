@@ -1,0 +1,5 @@
+{"unit": "mm", "material": "steel", "section": {"type": "tube", "da": 30, "di": 24},
+ "points": [[0, 0, 0], [500, 0, 0]],
+ "supports": [{"at": [0, 0, 0], "type": "fixed"}],
+ "loads": [{"at": [500, 0, 0], "force": [0, 0, -200]}],
+ "max_deflection": "L/300", "buckling": 2}

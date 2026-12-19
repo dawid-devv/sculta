@@ -1,6 +1,6 @@
 # `sculta-fem`: Optional Strength Pre-Check (Linear FEM) Addon
 
-- **Status:** Phases 1–3 shipped (`crates/sculta-fem`): voxel FEM core, CLI, heatmap, stdio MCP, radial selectors, pressure / torque / gravity loads — Phase 4+ Help Wanted
+- **Status:** Phases 1–13 on branch `feat/sculta-fem` (not yet committed beyond phase 1–3): voxel FEM with cut cells, tet10, modal, assemblies, thermal, frames (buckling, lateral-torsional buckling), shells with mesh generators, checks; overview and numbers: `crates/sculta-fem/BERICHT_NACHT2.md`
 - **Target:** Opt-in workspace crate (`crates/sculta-fem`, excluded from `default-members`)
 - **Core Impact:** `0 bytes` on core `sculta` / `sculta.wasm`, `0 tokens` on core `sculta-mcp`
 - **Dependencies:** none beyond what the workspace already uses (`sculta-core`, `sculta-lang`, `serde`, `serde_json`, `thiserror`)
@@ -80,11 +80,12 @@ Element-centre stress is `h/2` inside the surface, so it under-reads exactly whe
 
 - **Stair-stepping.** Curved or sloped faces become voxel staircases; local stress there is noisy and the peak can be exaggerated, so p99 is the robust figure. `vox=…%` in the summary says how well the voxel volume matches the mesh (warning beyond ±5 %).
 - **Thin features.** Walls thinner than about two cells are not resolved (the report warns when the thinnest bbox dimension has fewer than 4 cells). Refine with `--voxel` or `--max-cells`.
-- **Linear statics only:** small displacements, isotropic material, one bonded part, no contact, no plasticity, no buckling, no fatigue, no thermal, no dynamics. A warning appears when `u_max > 1 %` of the largest dimension (rotations start to matter).
+- **Linear statics only:** small displacements, isotropic material, one bonded part, no contact, no plasticity, no buckling of solids (frames: linear and lateral-torsional buckling via `buckling: N`, 4.12), no fatigue, thermal only as imposed temperature fields (no heat conduction), dynamics only as natural frequencies. A warning appears when `u_max > 1 %` of the largest dimension (rotations start to matter).
 - **Printed plastics** are treated as isotropic bulk material; real FDM parts are markedly weaker across layers.
 - **Singularities.** Clamp edges and load edges produce unbounded peak stress; do not size to `max`.
 - **Loads on clamped nodes are dropped.** A load that lands on nodes that are also fixed is absorbed by the support (the report says how many pressure-face corners that affects).
-- **Stress concentrations are read at cell centres**, `h/2` inside the surface, so the peak at a hole edge is under-read (see the Kirsch row below). Refine `--voxel` there before trusting `Kt`.
+- **Cut cells (default for one voxel part).** Every cell carries its filled volume fraction (8×8 X-rays; cells with ≥ 5 % fill are kept; stiffness, mass and thermal load scale with the fraction) and the surface recovery extrapolates to the TRUE wall (distance to the nearest CAD triangle) instead of a fixed half cell. LE1 at D went from −8.5 % to +0.7 %, torsion from +2.2 % to −0.04 %, a cantilever with sizes off the grid from −45 % to −14 % (details and the measured before/after table: `crates/sculta-fem/VALIDATION.md`, "Voxel cut cells"). `SCULTA_FC=off` restores the old occupancy; assemblies, tet10 and shells are unchanged. Rows below that predate this change (cell-centre occupancy) are marked in VALIDATION.md. The reported surface peak is the neighbour-confirmed value (second largest in a 1.5-cell boundary patch), the single-cell maximum is `peak_raw` in the JSON (`SCULTA_PEAK=raw` switches the headline back). Pressure is integrated on the CAD triangles (Gauss points spread with the hex8 shape functions), not on staircase faces: Lamé hoop −0.01 % / +0.22 % instead of −4.7 / −5.7 %.
+- **Stress concentrations** are read at the true wall since the cut-cell change (see above); coarse meshes (bore < 10 cells across) still under-read `Kt` by 3-7 % (Kirsch rows below: the older rows are cell-centre values). Refine `--voxel` or use `--converge` / tet10 there before trusting `Kt`.
 - **Curved boundaries converge non-monotonically in `h`** (the staircase changes shape with the grid phase), e.g. the pressurised tube below is +6.0 % / +8.8 % / +5.3 % / +3.3 % in `u_r` at `h = 2.5 / 1.25 / 1.0 / 0.8`. Budget about ±9 % on displacement at 8–10 cells through a curved wall.
 
 ## 3. Validation
@@ -158,12 +159,14 @@ Materials: `steel` (S235), `s355`, `c45`, `stainless`, `aluminium` (6061-T6), `a
 { "mcpServers": { "sculta-fem": { "command": "sculta-fem", "args": ["mcp", "--root", "/path/to/project"] } } }
 ```
 
-Two tools (`tools/list` is about 650 tokens, 2.6 kB):
+Four tools (`tools/list` is about 1400 tokens, 5.6 kB, guarded by a test (< 5600 chars); `fem_frame` is about 350 and `fem_shell` about 320 of them). Thermal loads: `fem_check` `delta_t` (K or `"DT:gx,gy,gz[,gr]@x,y,z"`) + `alpha`; `fem_frame` `delta_t`, `thermal`, `alpha`; `fem_shell` `delta_t`, `delta_t_gradient`, `alpha`. The material table carries alpha (nominal datasheet values):
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `fem_check` | `code` or `path`, `fix` and/or `fix_axes: ["SEL:xyz|r"]`, then any of `load` + `force: [fx,fy,fz]`, `pressure: ["SEL:MPA"]`, `torque: ["SEL:Tx,Ty,Tz[@x,y,z]"]`, `gravity: [gx,gy,gz]` (at least one load, unless `modes` is given; `load` and `force` go together); optional `density`, `part` or `parts: [{name, mat}]` (bonded assembly, see 4.8), `modes` (≤ 40) with `mode_png` + `mode` (PNG path and 1-based mode number), `mat`, `e_gpa`, `nu`, `yield_mpa`, `voxel`, `max_cells`, `precond` (`mg`/`jacobi`), `cases: [{name, load, force, pressure, torque, gravity}]` (≤ 16; top-level loads are common to all), `heatmap` / `deformed` (PNG paths, worst case), `view` | the compact summary text (one block per case + `worst:` line); `isError: true` + `ERR: …` on failure (a panic inside a tool also becomes `isError` text) |
+| `fem_check` | `code` or `path`, `fix` and/or `fix_axes: ["SEL:xyz|r"]`, then any of `load` + `force: [fx,fy,fz]`, `pressure: ["SEL:MPA"]`, `torque: ["SEL:Tx,Ty,Tz[@x,y,z]"]`, `gravity: [gx,gy,gz]` (at least one load, unless `modes` is given; `load` and `force` go together); optional `density`, `part` or `parts: [{name, mat}]` (bonded assembly, see 4.8), `modes` (≤ 40) with `mode_png` + `mode` (PNG path and 1-based mode number), `material` (alias `mat`), `e_gpa`, `nu`, `yield_mpa`, `voxel`, `max_cells`, `precond` (`mg`/`jacobi`), `elem` (`voxel` default / `tet10`, see 4.9), `required_sf`, `criterion` (4.11), `converge`, `vtk` (see 4.10), `cases: [{name, load, force, pressure, torque, gravity}]` (≤ 16; top-level loads are common to all), `heatmap` / `deformed` (PNG paths, worst case), `view` | the compact summary text (one block per case + `worst:` line); `isError: true` + `ERR: …` on failure (a panic inside a tool also becomes `isError` text) |
 | `fem_materials` | — | material table |
+| `fem_frame` | `section` (`tube`/`rod`/`rect`/`rect_tube`/`i`/`u`, or a standard-profile name such as `"IPE200"`), `points` (3-D polyline), `supports`, `loads` (`{at, force, moment, z_a}`), optional `unit`, `material` (or `custom` + `e_gpa`, `nu`, `yield_mpa`), `probes`, `max_element`, `line_loads`, `self_weight`, `shear` (default true), `required_sf`, `criterion`, `k_eff`, `buckling` (N lowest linear buckling factors), `max_deflection` | compact beam/frame summary, see 4.9 and 4.10 |
+| `fem_shell` | `mesh` (generated: plate / cylinder / profile) or `nodes`, `supports` (`{node|set|near, fixed:[6 bools]}`), `quads` / `tris` (`{n, t, pressure}`), `loads`, `gravity`, `unit`, `material` (+ `e_gpa`, `nu`, `yield_mpa`, `density`), `required_sf`, `criterion`, `max_deflection` | compact shell summary, see 4.12 |
 
 `--root DIR` (or `SCULTA_MCP_ROOT`) restricts every file read, file write and script import to those folders, like `sculta-print`.
 
@@ -301,9 +304,9 @@ Each mode reports its frequency, the dominant displacement direction, the effect
 | same, 2nd bending, thin axis | 1297.3 Hz | 1309.0 Hz (`4.6941²` mode) | −0.9 % |
 | same, first torsion | 2995.9 Hz | 2970.5 Hz (Saint-Venant `β = 0.2287`, `√(GJ/ρI_p)/4L`) | +0.9 % |
 | Free-free 200×20×10, `h = 2`: 6 rigid modes, first bending | 1317.0 Hz | 1329.0 Hz (`4.7300²`) | −0.9 % |
-| Stepped shaft (`examples/shaft.sculta`, `h = 1`, 125 260 cells, 411 k DOF, 101 it, 24 s on a loaded machine), radial bearing seats at z = 8.5 / 151.5 | f₁ = 3082.8 Hz (x/y pair degenerate, 1 rigid rotation about Z) | 3063.9 Hz stepped Euler–Bernoulli beam, pinned at the bearings, consistent mass, 1 mm elements | +0.6 % |
+| Stepped shaft (`examples/shaft.sculta`, `h = 1`, 125 260 cells, 411 k DOF, 101 it, 24 s on a loaded machine), radial bearing seats at z = 8.5 / 151.5 | f₁ = 3035.3 Hz (x/y pair degenerate, 1 rigid rotation about Z; cut cells, 51 s) | 3063.9 Hz stepped Euler–Bernoulli beam, pinned at the bearings, consistent mass, 1 mm elements | −0.9 % |
 
-The shaft reference is a 1-D Euler–Bernoulli model of the same revolve profile (circular sections read from the script, fillets included, no shear deformation, rotary inertia or gear mass; see `tests/shaft_modal.rs`). The quick hand estimate with one equivalent diameter `d = 32 mm` over the 143 mm bearing span, `f = (π/2)(d/4)√(E/ρ)/L²`, gives 3178 Hz (+3.7 % vs the beam model). **Critical speed:** the first bending frequency is the lowest lateral critical speed of a non-rotating-gyroscopic model, `n_crit = 60·f₁`: 60 × 3082.8 = **184 970 rpm** for this short, thick shaft (about 30× a typical gear-box shaft speed, so resonance is not the design driver here); the report prints that line for every modal run. It is a rough bound: gyroscopic stiffening, bearing compliance and attached masses (gears, couplings) are not in the model, so add their masses to the part or treat the number as an upper bound.
+The shaft reference is a 1-D Euler–Bernoulli model of the same revolve profile (circular sections read from the script, fillets included, no shear deformation, rotary inertia or gear mass; see `tests/shaft_modal.rs`). The quick hand estimate with one equivalent diameter `d = 32 mm` over the 143 mm bearing span, `f = (π/2)(d/4)√(E/ρ)/L²`, gives 3178 Hz (+3.7 % vs the beam model). **Critical speed:** the first bending frequency is the lowest lateral critical speed of a non-rotating-gyroscopic model, `n_crit = 60·f₁`: 60 × 3035.3 = **182 100 rpm** for this short, thick shaft (about 30× a typical gear-box shaft speed, so resonance is not the design driver here); the report prints that line for every modal run. It is a rough bound: gyroscopic stiffening, bearing compliance and attached masses (gears, couplings) are not in the model, so add their masses to the part or treat the number as an upper bound.
 
 Limits: free rigid modes are only recognised when the Rayleigh quotient is a numerical zero relative to the highest converged one; an unsupported *thin* shell can have very low but non-zero flexible modes that look rigid-ish. Frequencies barely move with the voxel size on the cantilever (`h = 2.5 → 209.5 Hz`, `h = 2 → 209.5 Hz`, `h = 1 → 209.4 Hz`); on thin or curved parts refine until they stop moving.
 
@@ -338,13 +341,142 @@ Note on the parallel-bars case: an unsymmetric steel/aluminium pair loaded on it
 
 Limits: bonded only (a pin in a bore is glued to it, so bearing and friction slip, pre-load and contact opening are not modelled and the bore stress is optimistic where a real pin would separate); coincident-surface parts voxelise gap-free, but clearance fits thinner than the voxel disappear; per-part materials are isotropic; the interface faces of a `part:` selector may pick up a voxel ring of the neighbouring part within `0.9 h` of the selected triangles.
 
+### 4.9 Phase 11: element forms (`--elem voxel|tet10`) and 1-D frames
+
+The addon now has three ways to model a part. Pick by geometry:
+
+| Form | Use it for | Do not use it for |
+|---|---|---|
+| `voxel` (default) | prismatic or blocky parts, fast checks, modal analysis, bonded assemblies, anything with sharp edges | curved surfaces where the peak stress matters (bores, fillets, notches): the staircase costs 5-9 % |
+| `tet10` (`--elem tet10`, MCP `elem`) | curved parts (pipes, bores, holes, shafts), notch peaks, surface stress at curved faces | shells thinner than ~1.2 lattice cells (volume loss), sharp rims, modes, assemblies (clear error), quick iteration (about 10x slower) |
+| `fem_shell` / `sculta-fem shell` | thin plates, sheet-metal brackets, tanks (t << span), given as a mid-surface mesh | thick or compact parts (use solids), local stress concentrations at holes unless meshed, plastic collapse |
+| `fem_frame` / `sculta-fem frame` | tubes, rods, bars and frames given as a centre-line polyline: stay, boom, roll bar, rack | 3-D details (joints, holes), thin-wall local buckling, anything where shear deformation matters (members shorter than ~3 section depths) |
+
+**`tet10`.** Body-fitted quadratic tetrahedra from isosurface stuffing on a BCC lattice (Labelle and Shewchuk 2007; the lattice origin is `bbox.min - h`, so aligned boxes mesh exactly), mid-edge nodes projected onto the surface; 4-point Gauss TET10 elements, block-sparse stiffness, threaded matvec, block-Jacobi PCG (1000-7000 iterations; multigrid is not available). Selectors, `--fix`, `--fix-axes`, all load kinds (consistent 6-node face tractions), load cases, report fields, heat map and deformed PNG work as for voxels (the heat map is IDW-interpolated from boundary nodes). `h` is `--voxel` (the lattice spacing); without it the mesher picks `min(min_dim/5, wall/2.5)` raised to fit a 150k-node budget (hard cap 200k nodes, then a clear error). `modes` and `parts` return an error that names the voxel path.
+
+Measured (release, same cases and settings as section 3; voxel numbers are the rows above):
+
+| Case | Reference | voxel | tet10 | tet10 detail |
+|---|---|---|---|---|
+| Cantilever tip deflection | 0.7619 mm | -0.59 % | **-0.48 %** | h = 2.5, 55k nodes, 1778 it, 5.2 s |
+| Cantilever top-fibre stress | 30.00 MPa | -1.25 % | **0.00 %** (30.000) | |
+| Shaft torsion, twist / surface tau | 7.882e-4 rad / 3.183 MPa | +2.19 % / +2.25 % | **+0.06 % / +0.33 %** | h = 2.5, 1197 it, 2.6 s |
+| Self-weight tip | 0.008801 mm | -0.76 % | **-0.62 %** | h = 2.5, 1755 it |
+| Kirsch plate, surface vm `Kt_net` | 2.72 | -5.0 % (h = 1.0) / -6.9 % (h = 1.25) | **-0.1 %** (2.717) | eighth model, h = 1.25, 150k nodes, 1872 it, 13.9 s; h = 2.5: -4.1 % |
+| Lame pipe hoop at `r_i` (mid bands) | analytic | +8.3 % at `r = 15` (h = 1.25) | **-0.27 / +0.09 %** | quarter pipe, z symmetry plane, h = 2.5 and 2.0 |
+| Lame `u_r(r_i)` / `u_r(r_o)` | analytic | +5.3 % (`r_o`, h = 1.0) | **+0.26..+0.66 % / +0.72..+1.22 %** | h = 2.5 and 2.0 |
+
+Time on the 200x20x10 beam at `h = 2.5`: voxel 0.06 s (2.6k cells), tet10 5.5 s (165k DOF). Robustness pass over 9 varied parts (gear, threaded bolt, enclosure shell, mug, flange, pulley, loft, L-bracket, revolved bar): no panic, every part gives a result or a clear error; 0.6-16 s for tet10 vs 0.05-1.2 s for voxel.
+
+Known limits of the tet10 mesher (isosurface stuffing without feature preservation):
+
+- Sharp edges and free rims are chamfered/rounded: about -5 % hoop stress within one wall thickness of a free pipe rim (`u_r` -1.5 %). Gate the mid-length, not the rim.
+- Thin shells lose volume (a 1.5 mm enclosure: -21 % volume at 0.8 lattice cells through the wall; the report warns, use voxels or a smaller `--voxel`).
+- Results depend on the lattice spacing when the geometry is not aligned to it: near symmetry planes some mid-edge nodes stay straight where the Jacobian check would fail, giving Lame errors up to about -4 % at unaligned spacings (h = 1.5, 1.7). Prefer spacings that divide the part's main dimensions; use two spacings and compare.
+- The pressure resultant on a coarse lattice is about 1 % low (5942 vs 6000 N in the Lame test).
+- Block-Jacobi needs 1000-7000 iterations; SGS/IC(0) were rejected (a sequential sweep is slower per iteration than the threaded matvec).
+- Linear tets (the stuffing result before upgrading) are not exposed; static single part only.
+
+**`fem_frame` / `sculta-fem frame`.** `sculta-fem frame spec.json` (also `-` for stdin or an inline `{...}`; `--json` for the full report). 3-D Euler-Bernoulli beams, 6 DOF per node, banded Cholesky, automatic subdivision (`max_element`, default length/24; support and load points become nodes; they are snapped to the polyline within 0.2 % of its length with a `warn:`). Euler-Bernoulli by default (Timoshenko shear with `shear: true`, 4.10; it would add about 0.8 % to the 200 mm cantilever deflection). Local axes: `x` along the member, `z` = "up" for a horizontal member (global +Z; a vertical member uses `y = Y`), `rect(b, h)` has `b` along local `y`, `h` along local `z`. Sections: `tube(da, di)`, `rod(d)`, `rect(b, h)`, `rect_tube(b, h, t)`; `rect` torsion uses the standard `J` approximation, `rect_tube` the closed thin-wall formula. Supports: `{"at":[x,y,z],"type":"fixed|pinned"}` or `{"at":..,"dofs":"xyz rx"}`; loads `{"at":..,"force":[N],"moment":[N*m]}`; `probes` report `N, Vy, Vz, T, My, Mz`, `sigma_top/bottom`, `sigma max/min` (outer fibre), `tau`, `vm` at any station; the report also gives reactions, `u_max`, worst `sigma`/`vm`, `SF = Re/vm` and an equilibrium error.
+
+```json
+{"unit":"mm","material":"steel","section":{"type":"tube","da":30,"di":24},
+ "points":[[0,0,0],[154,0,0],[283.9,0,-75]],
+ "supports":[{"at":[0,0,0],"type":"fixed"}],
+ "loads":[{"at":[225.95,0,-41.52],"force":[-875,0,-1515.54]}],"probes":[[80,0,0]]}
+```
+
+Validation (`tests/frame.rs`, all analytic, release or debug):
+
+| Case | Reference | Measured |
+|---|---|---|
+| Cantilever 200 mm, rect 10(y)x20(z), `F = 100 N`, E = 210 GPa: tip / top-fibre stress | 0.19048 mm / 30.000 MPa | exact to 1e-6 |
+| Same, rect 20x10 (weak axis) | 0.7619 mm / 60.00 MPa | exact to 1e-6 |
+| Cantilever rod d12, root moment and tip deflection | `F L`, `F L^3/(3EI)` | rel. error < 1e-6 |
+| Simply supported rod, central load: midspan deflection, `M = F L/4` | `F L^3/(48EI)` | rel. error < 1e-6 |
+| L-frame (column 400 + beam 300, fixed base, vertical tip load): tip displacement, base moment | unit-load hand solution (bending + column rotation + axial) | rel. error < 1e-6 |
+| Round shaft torsion: `T`, `tau = 16T/(pi d^3)` | 120 N*m, 39.114 MPa | exact to 1e-9 |
+| **Bent tube** da 30 / di 24, E 200 GPa, hand calculation at x = 80 mm: `sigma_top` / `sigma_bottom` | +161.11 / -167.99 MPa | +161.115 / -167.992 MPa (+0.003 % / +0.001 %); the load point 0.0176 mm off the leg is snapped with a warning |
+
+Limits: linear and small-displacement; point loads and uniform line loads (4.10); stresses are outer-fibre beam stresses (no stress concentration at joints or supports); combined shear is the conservative sum `tau_torsion + k V/A` in the von Mises value; `rect` torsion is an approximation; no joint flexibility; linear buckling only via `buckling: N` (4.12).
+
+### 4.10 Phase 12: convergence check, patch selectors, frame line loads, VTK export
+
+**`--converge` (MCP `converge: true`, `FemOptions.converge`; voxel and tet10, single part).** After the main solve the model is solved again at about 1.5 x `h` (if that grid does not fit the geometry and its modelled volume differs by more than 2 %, 1.25 / 1.75 / 1.4 / 1.6 / 2.0 are tried and the best one is kept; a remaining mismatch is a `warn:`). The report line `converge: h=2 vs 2.5mm: u_max +0.0% vm_max +2.0% p99 -0.3% -> stable` (JSON `convergence`) gives the change fine vs coarse of the displacement, the peak von Mises (max of cell and surface) and the p99 headline, plus a verdict: `stable` (all < 5 %), `check` (5..15 %), `singular?` (> 15 %, or a peak that rises > 5 % while the displacement is stable to 2 %: a sharp re-entrant corner or point load, where the peak never converges). Cost: one extra, cheaper solve.
+
+| Case | u_max | vm_max | p99 | Verdict |
+|---|---|---|---|---|
+| Cantilever 200x20x10, voxel h = 2.0 vs 2.5 | +0.0 % | +2.0 % | -0.3 % | stable |
+| L-bracket with sharp inner corner, voxel h = 1.0 vs 1.25 | +0.3 % | +7.0 % | -0.7 % | singular? |
+| Same cantilever, tet10 h = 2.5 vs 3.125 | -2.1 % | -10.9 % | -1.8 % | check (the peak is the clamp edge) |
+
+**Patch selectors `near(x,y,z,r)` and `box(x0,y0,z0,x1,y1,z1)`** (model units; every selector context: `--fix`, `--load`, `--pressure`, `--torque`, `--fix-axes`, MCP, combinable with `&`, `|`, `!`). Like the bound selectors a face matches when **every vertex** is inside (sphere / box, inclusive). So a patch on a long face needs profile points: a tube from `pipe(...)` has 60 mm tall side faces that no patch can select; build it with `revolve([...])` and split the wall every few mm (see `tests/selectors.rs`). Test: 100 N on `near(20,0,0,5)`, `box(15,-4,-3,25,4,3)` and two patches on a tube fixed by `near(0,0,-30,25)`: applied force = requested resultant exactly, reaction 100.000 N, equilibrium error < 2e-8.
+
+**Frame (`fem_frame`) additions.** `line_loads: [{"member": i?, "q": [qx,qy,qz], "frame": "global|local"}]` is a uniform load in **N/m** on member `i` (polyline segment, 0-based; omitted = all members), `self_weight: true` adds `rho A g` per member (`gravity`, default `[0,0,-9.81]`), `shear: false` switches to Euler-Bernoulli (Timoshenko is the default since 4.11). Shear areas: Cowper's coefficient for `tube`/`rod` (`6(1+nu)(1+m^2)^2 / ((7+6nu)(1+m^2)^2 + (20+12nu)m^2)`, `m = di/da`), `5/6 A` for `rect`, the two webs `2t(h-t)` / `2t(b-t)` for `rect_tube`. Peak stresses are scanned at both ends and the middle of every element; section forces inside an element include the line load. Gates (`tests/frame.rs`, relative error < 1e-6):
+
+| Case | Reference | Measured |
+|---|---|---|
+| Simply supported rod d12, L = 300 mm, q = 800 N/m (global and local frame): midspan deflection | `5 q L^4 / (384 E I)` = 0.39473 mm | exact |
+| Same: `M` at L/2 and L/4, end reaction | `q L^2/8`, `q x (L-x)/2`, `q L/2` | exact |
+| Self-weight cantilever rod d20, L = 400 mm: tip, root moment, root force | `rho A g L^4/(8EI)` = 0.046939 mm, `q L^2/2`, `q L` | exact |
+| Timoshenko cantilever rect 10x20, L = 100 mm, P = 1000 N | `P L^3/(3EI) + P L/(kappa G A)` = 0.245524 mm (Euler-Bernoulli 0.238095 mm, +3.12 %) | exact |
+
+**VTK export (`--vtk out.vtk`, MCP `vtk`, `sculta_fem::vtk::vtk_string`).** Legacy ASCII `DATASET UNSTRUCTURED_GRID` for ParaView/VisIt: voxel models as `VTK_HEXAHEDRON` on the used grid nodes, tet10 as `VTK_QUADRATIC_TETRA` (the worst case is written). Points are in model units; point data `displacement_mm` (vector, plus `von_mises_mpa` per node for tet10); cell data `von_mises_cell_mpa` and `von_mises_surface_mpa`. `tests/vtk.rs` checks header, point/cell counts, connectivity ranges, cell types and data lengths for both element forms.
+
+### 4.11 Phase 13: engineering checks ("Nachweise")
+
+All checks are reported in the text summary and in the JSON (`design` for solids; `verdict`, `buckling`, `deflection`, `required_sf`, `criterion` for frames). Options: `--required-sf X` / `required_sf` (default 1.5), `--criterion vm|tresca` / `criterion`.
+
+| Check | Formula | Where |
+|---|---|---|
+| Yield safety | `S = Re / sigma_eq`, `sigma_vM = sqrt(sigma^2 + 3 tau^2)` (frames) or the 3-D von Mises; Tresca: `sigma_T = sigma_1 - sigma_3` (solids), `sqrt(sigma^2 + 4 tau^2)` (frames); verdict `FAILED: SF` when `S < required_sf` | solids and frames |
+| Buckling of compression members (frames) | slenderness `lambda = k_eff L / i`, `i = sqrt(I_min / A)`, transition `lambda_c = pi sqrt(E / Re)`; Euler (`lambda >= lambda_c`) `sigma_cr = pi^2 E / lambda^2`; Johnson parabola (`lambda < lambda_c`) `sigma_cr = Re - Re^2 lambda^2 / (4 pi^2 E)`; `S_b = sigma_cr A / |N|` with the largest compression `N` of each member; `k_eff` default 1 (pinned-pinned; 0.5 clamped both ends, 2 cantilever) | frames |
+| Deflection limit | `u_max <= limit`, `max_deflection` absolute (mm) or `"L/300"` (`L` = longest member); verdict `FAILED: DEFLECTION` | frames |
+| Short members | warning for every member with `L/h < 10` (`h` = section depth): Timoshenko is on by default but a 3-D solid model (tet10) is recommended | frames |
+| St.-Venant design value | peak von Mises (cell and surface values) over all elements and over the elements farther than `zone = max(2h, sqrt(area of the largest load/support patch))` from every load and support face (distance to the face triangles); the **outside value is the design value** (`sf_design = Re / design`), the overall peak is reported next to it. Singular peaks at point loads and fixes are not real. | solids |
+| Mesh rule | cells (voxel; run length of solid cells through the design peak along x, y, z, the smallest) or lattice layers (tet10; ray cast to the surface along x, y, z) through the wall at the design peak: `< 3` voxels or `< 2` layers adds `MESH` to the verdict; the convergence verdict is folded in (`singular?` adds `SINGULAR`, `check` adds a note) | solids |
+
+Timoshenko (default `shear: true`, `shear: false` = Euler-Bernoulli): `phi = 12 E I / (G A_s L^2)`, `A_s = kappa A` with `kappa = 5/6` (rectangle), Cowper `6(1+nu)(1+m^2)^2 / ((7+6 nu)(1+m^2)^2 + (20+12 nu) m^2)`, `m = di/da` (solid rod 0.886 at nu = 0.3 reducing the thick tube towards ~0.5 for thin walls), the two webs for `rect_tube`.
+
+**Fatigue is not implemented.** A Goodman estimate without surface and size factors would suggest a verification the addon cannot give (no FKM); use the stresses from the heat map / VTK and an external fatigue check.
+
+Gates (`tests/frame.rs`, `tests/design.rs`):
+
+| Case | Reference | Measured |
+|---|---|---|
+| Timoshenko cantilever rect 10x20, L = 100 mm: tip | `P L^3/(3EI) + P L/(kappa G A)` | exact to 1e-6 (+3.12 % vs Euler-Bernoulli) |
+| Euler column rod d20, L = 1000 mm, 10 kN (pinned-pinned): slenderness, `S_b` | `lambda = 200`, `sigma_cr = 51.8 MPa`, `S = 1.628` | exact to 1e-9 |
+| Johnson column L = 300 mm, 20 kN: `S_b` | Johnson formula | exact to 1e-9 |
+| `k_eff = 0.5` | `lambda = 100` | exact |
+| Tresca vs von Mises frame (bending + torsion + shear) | `sqrt(s^2 + 4 t^2)` vs `sqrt(s^2 + 3 t^2)` | exact to 1e-9 |
+| Tresca closed form (uniaxial, pure shear, hydrostatic, biaxial) | 100, 100, 0, 140 | exact |
+| Cantilever (voxel, h = 2): vm overall 58.5 MPa, design value outside the 14.1 mm zone | `M c / I` at the zone edge 55.8 MPa | 55.4 MPa |
+| 2 mm plate at h = 1 | 2 voxels through the wall | `FAILED: MESH` |
+| L-bracket with `--converge` | `singular?` | `FAILED: SINGULAR` |
+
+### 4.12 Shells (`fem_shell`) and frame buckling
+
+**`sculta-fem shell <spec.json|-|'{json}'> [--json]`** (MCP `fem_shell`; library `sculta_fem::shell`). Linear-static thin shells on a generated mesh (`mesh`: plate / cylinder / profile box, L, U, hat with node sets `x0 x1 y0 y1 z0 z1 a0 a1 face`; `src/shellgen.rs`; a set load is a total force spread by edge length, `near:[x,y,z]` picks a node) or on a user mesh: `nodes` (3-D), `quads` and `tris` as `{n:[...], t, pressure}` (pressure in Pa along `+n`, `n = x,r x x,s`, i.e. counter-clockwise node order seen from +n), `supports` `{node, fixed:[ux,uy,uz,rx,ry,rz]}` (default all fixed), nodal `loads` `{node, force [N], moment [N*m]}`, `gravity`, `unit` m|cm|mm, `material` (+ overrides). Elements: MITC4 Reissner-Mindlin quad (kappa 5/6, tied shear) with a Q4 membrane plus condensed incompatible modes; DSG3 + CST triangle; warped quads are projected onto the mean plane with rigid offset links so rigid-body motion stays stress-free. In-plane rotation (drilling) is stabilised with a penalty `G t A t^2/(t^2+100 A)` (about `G t^3/100` for thin elements; see `drill_stiffness` and VALIDATION.md finding 1); solver is RCM-ordered skyline Cholesky with iterative refinement.
+
+Report: `u_max`, reactions, von Mises and Tresca (top / mid / bottom, MPa), mass, equilibrium error. Checks as for frames: `required_sf` (default 1.5), `criterion` `von_mises|tresca`, `max_deflection` (mm or `"L/300"`, L = largest bbox extent); status `SHELL OK`, `SHELL FAIL` (verdict `SF`, `DEFLECTION` or `SF+DEFLECTION`) or `SHELL YIELD` (SF < 1). Validation (`tests/shell.rs`, `tests/nafems.rs`, `VALIDATION.md`): Navier simply supported and clamped plates +0.07 % / -0.09 %, cantilever strip -0.06 %, Scordelis-Lo -0.19 %, pinched cylinder -2.6 %, NAFEMS hemisphere +0.6 %, MacNeal-Harder twisted beam +0.8 % / +0.6 %, folded box tube -0.3 %; thin plates are locking-free (t/L = 1e-3). Known limit: coarse skewed meshes are a few % soft (12x2 twisted beam +3.5 %), triangles are stiffer than quads (-7.7 % on the box tube); stresses are from the shell mid-surface (no joint or weld stress concentration). CLI test: `tests/cli_shell.rs`, MCP test: `tests/mcp.rs`.
+
+**Frame buckling.** `"buckling": N` in a frame spec (MCP `fem_frame`) adds the lowest N linear buckling factors lambda (critical load = lambda x applied loads) from `buckling.rs`; the text summary prints `linear buckling: load factors lambda = [...]`. The geometric stiffness holds the axial force and the bending-moment coupling `My v'' theta + Mz w'' theta` (lateral-torsional buckling, verdict `BUCKLING_LTB`); open sections `i` / `u` carry a warping DOF (Vlasov, `Iw`), a load can sit above / below the shear centre (`z_a`), and a channel has its shear-centre offset for axial force. Gates and limits: `VALIDATION.md`, "Lateral-torsional buckling".
+
 ## 5. Roadmap (Help Wanted)
 
-1. **More load cases:** several independent load cases / combinations in one run (loads superpose in a single case today), centrifugal and thermal loads, bearing loads with a cosine distribution.
-2. **Partial constraints:** roller/symmetry faces (fix only some axes), pinned holes with radial-only support.
+1. **More load cases:** load cases exist for `fem_check` (4.5); open: cases for frames and shells, centrifugal loads, bearing loads with a cosine distribution.
+2. **Partial constraints:** `--fix-axes` (4.4) covers roller faces and radial bearing seats; open: symmetry-plane shortcuts.
 3. **Contact between assembly parts** (frictionless / bearing, clearance fits, bolt pre-load); bonded assemblies with per-part materials exist since §4.8.
-4. **Better surface accuracy:** cut-cell / immersed-boundary correction of the voxel staircase, adaptive (octree) refinement near peaks.
-5. **Linear buckling**; modal analysis exists since §4.7 (add rotor-dynamics: gyroscopic terms, bearing stiffness and lumped attached masses for real critical speeds).
+4. **Better surface accuracy:** cut cells are done (2.2); open: adaptive (octree / tet) refinement near peaks, unfinished and awaiting a decision (`SCULTA_ADAPT_*`, `tetrefine.rs`); (body-fitted `tet10` exists since §4.9: feature-preserving meshing, a multigrid or IC preconditioner, modal and assembly support for tets, graded/adaptive meshes and distributed loads on frames are the open parts).
+5. **Buckling of solids and shells** (frames incl. lateral-torsional: done, 4.12); modal analysis exists since §4.7 (add rotor-dynamics: gyroscopic terms, bearing stiffness and lumped attached masses for real critical speeds).
 6. **Orthotropic print model** (layer-direction weakness for FDM) and per-material allowables.
 7. Multithreaded V-cycle (smoothing and transfers are serial today; at 1–2 s solves the fine matvec still dominates), SIMD element kernel, parallel vector updates, Chebyshev smoother or W-cycle if hierarchies get deeper.
 8. **In-script annotation of loads and fixtures** so the check travels with the model.
+
+### Standard profiles (`src/profiles.rs`)
+
+`"section": "IPE200"` (also `{"profile": ...}`) accepts IPE 80-400, HEA/HEB 100-400, `RHS<h>x<b>x<t>` (h along local z = strong axis), `SHS<a>x<t>` and `CHS<d>x<t>`; unknown names get an error listing the families. Only nominal dimensions are tabulated (EN 10365 for I/H with root radius `r`; hollow sections after EN 10210-2 with outer radius 1.5 t, inner t; dimensions are converted from mm to the frame `unit`). All properties are computed: root fillets as spandrels (`I`, `r` key), corner radii of rectangular tubes (`ro`, `ri` keys; sharp corners if omitted), `It` of rolled I sections with the ArcelorMittal fillet formula, of rectangular tubes by Bredt plus open-wall term, `Iw` of I sections from the flanges. Gates (`tests/profiles.rs`, computed vs published, release; tolerances A, Iy, Iz <= 1 %, It <= 5 %, Iw <= 3 %, not loosened): worst deviations A 0.09 %, Iy 0.21 %, Iz 0.95 % (IPE200: printed 142 cm4, exact 142.4; the model overshoots because the flange toe radius is not modelled), It 3.1 % (HEB200/HEB300: the fillet formula gives 57.9/183 vs printed 59.7/189 cm4), Iw 0.1 %. RHS100x50x5, RHS90x50x5 and CHS48.3x3.2 match to 0.1-0.3 % including It. Sources (read 2026-12-15, publisher values rounded to 3 digits): ArcelorMittal Orange Book "Beams - Parallel flange I sections - IPE - S355 - 1. Section properties" (https://orangebook.arcelormittal.com/index.php/node/6; IPE200/300/400, Iw printed in dm6) and "Beams - Wide flange beams - HE - S355 - 1. Section properties" (https://orangebook.arcelormittal.com/index.php/node/16; HE 200 A, HE 200 B, HE 300 B); eurocodeapplied.com "Design properties of hot finished Rectangular Hollow Section (RHS) for S235 steel class" (https://eurocodeapplied.com/design/en1993/rhs-design-properties; ro = 7.5, ri = 5 mm at t = 5, columns A, Iy, Iz, IT) and the CHS table (https://eurocodeapplied.com/design/en1993/chs-design-properties). Tata's own Blue Book pages could not be read (certificate error on tatasteeluk.com), so the hollow-section references are a secondary design table built on EN 10210-2, not the printed standard. **Unbelegt:** the Iw gate of HEA200 (108000 cm6) and the IPE/HEB torsion values rely on the same ArcelorMittal tables only; no independent second source was found; the EN 10210-2 Annex B / EN 10365 printed tables were not consulted. **It of rolled I/H sections, open point (checked, left unchanged):** the formula in use is `2/3 (b - 0.63 tf) tf^3 + 1/3 (h - 2 tf) tw^3 + 2 a D^4 - 0.420 tf^4` with `a = tw/tf (0.10 + 0.15 r/tf)` and `D = ((tf + r)^2 + (r + 0.25 tw) tw) / (2 r + tf)` (Roark-type fillet correction; written from memory, the Orange Book notes page https://orangebook.arcelormittal.com/node/162 section 3.2.6 only shows its formula as images and cites SCI P385 "Design of steel beams in torsion", which was not available). Against the published ArcelorMittal values it gives IPE200/300/400 +0.3/+0.6/0.0 %, HEA200 +2.2 %, HEB200/300 -3.1/-3.0 %. Variants tried and rejected: exact rectangle factor for the flange (no change), web `h - tf` (IPE +1 %, HEB -2.5 %), `D` with `tw/2` (all +2 %...-1.7 %); a least-squares refit of the two coefficients of `a` only reaches about 1.7 % worst case on the six sections, i.e. it would be curve fitting to six three-digit values, so it was not adopted. The residual pattern (HEA high, HEB low at equal r) shows the Roark fillet term does not capture the dependence on flange thickness; the proper fix needs the P385 formula itself. Gate tolerance stays 5 %. The deviation is conservative for HEB (less torsional stiffness) and non-conservative for HEA (+2 %).
+
+**Angles `L` (equal and unequal; `L50x5`, `L100x50x8`, `{"type":"l","b","h","t","r1","r2"}`).** Area, centroid, `Iy`, `Iz`, product `Iyz` and the principal moments `Iu >= Iv` are computed from the two legs plus the root fillet (spandrel, `r1`) minus the two toe radii (`r2`, rounded at the inner leg ends as in EN 10056-1); by name the radii are approximated as `r1 = 1.25 t`, `r2 = r1/2` (the table radii vary slightly, e.g. 7/3.5 at L50x5, 16/8 at L150x12); `{"type":"l"}` takes `r1`, `r2` (default 0). In the frame model local `y` is the major axis `u` (`Iy = Iu`) and local `z` the minor axis `v` (`Iz = Iv`), so the member orientation has to put the legs accordingly; stresses are evaluated at the six leg corners in principal axes (`sigma = N/A + My z/Iu - Mz y/Iv`). The torsion constant is thin-walled, `(b + h - t) t^3 / 3` (6-12 % below the printed values: conservative, no fillet term); warping is neglected and the shear centre is not modelled. **Not covered, warning in every result:** flexural-torsional and lateral-torsional buckling of angles (the linear buckling of a column gives the flexural modes about `u` and `v` only). Gates (`tests/profiles.rs`, release): A, Iy, Iz, Iu, Iv of L50x5, L80x8, L100x10, L150x12, L150x90x10 and L100x65x8 against the ArcelorMittal Orange Book (https://orangebook.arcelormittal.com/node/220 equal leg, https://orangebook.arcelormittal.com/node/225 unequal leg, S355 tables, values rounded to 3 digits, read 2026-12-15; eurocodeapplied.com has no angle table) within 0.6 % (tolerance 1 %), centroid within 0.5 %, `tan alpha` 0.360 / 0.413 reproduced, thin-walled `It` -9...-12 % (gate 15 %); cantilever columns L100x100x10 and L150x90x10: Pcr within 0.05 % of Euler with `Iv`. The requested sizes L100x50x8 and L100x75x8 do not appear in the table (nearest L100x65x8 was used).
+
+IPE200 simply supported beam: LTB `Mcr` within 0.5 % of `C1 Mcr0` (C1 = 1.365), HEA200 cantilever column within 0.1 % of Euler.

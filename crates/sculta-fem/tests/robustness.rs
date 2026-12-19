@@ -2,7 +2,7 @@
 //! (converged, finite numbers, small equilibrium error) or fail with a clean, actionable `FemError`; none may
 //! panic, and each must finish within 15 s. Prints a table row per part (`cargo test --release -- --nocapture`).
 
-use sculta_fem::{analyze_script, AxisFix, FemOptions, Load};
+use sculta_fem::{analyze_script, AxisFix, ElemKind, FemOptions, Load};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
@@ -145,6 +145,61 @@ fn varied_parts_solve_or_fail_cleanly() {
         eprintln!("{r}");
     }
     assert!(failures.is_empty(), "robustness failures:\n{}", failures.join("\n"));
+}
+
+/// The same parts with `elem: tet10`: no panic; each case solves (finite numbers, converged, small equilibrium
+/// error) or fails with a clean `FemError`. Time and element counts are printed against the voxel run.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow; run with --release")]
+fn varied_parts_tet10_solve_or_fail_cleanly() {
+    let mut rows = Vec::new();
+    let mut failures = Vec::new();
+    for c in cases() {
+        let mut o = c.opts.clone();
+        let t = Instant::now();
+        let vox = analyze_script(c.code, None, &o).map(|(_, s)| (s.report.cells, s.report.safety_factor, s.report.umax_mm, s.report.solve_ms));
+        let t_vox = t.elapsed().as_secs_f64() * 1e3;
+        o.elem = ElemKind::Tet10;
+        let t = Instant::now();
+        let res = catch_unwind(AssertUnwindSafe(|| analyze_script(c.code, None, &o)));
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let Ok(res) = res else {
+            failures.push(format!("{}: PANIC", c.name));
+            continue;
+        };
+        let (vc, vsf, vu) = vox.map(|v| (v.0, v.1, v.2)).unwrap_or((0, f64::NAN, f64::NAN));
+        match res {
+            Ok((_, sol)) => {
+                let r = &sol.report;
+                rows.push(format!(
+                    "| {} | {} / {} | {} | {:.0} / {:.0} ms | {:.2} / {:.2} | {:.4} / {:.4} | {} |",
+                    c.name,
+                    vc,
+                    r.cells,
+                    r.iterations,
+                    t_vox,
+                    ms,
+                    vsf,
+                    r.safety_factor,
+                    vu,
+                    r.umax_mm,
+                    if r.warnings.is_empty() { "-".to_string() } else { r.warnings.join(" / ") }
+                ));
+                let finite = [r.umax_mm, r.vm_p99_mpa, r.vm_max_mpa, r.vm_surf_p99_mpa, r.vm_surf_max_mpa, r.safety_factor, r.equilibrium_error]
+                    .iter()
+                    .all(|x| x.is_finite());
+                if !(finite && r.equilibrium_error < 1e-3) {
+                    failures.push(format!("{}: converged={} finite={} eq_err={:e}\n{}", c.name, r.converged, finite, r.equilibrium_error, r.summary()));
+                }
+            }
+            Err(e) => rows.push(format!("| {} | {} / - | - | {:.0} / {:.0} ms | error | {} |", c.name, vc, t_vox, ms, e)),
+        }
+    }
+    eprintln!("| part | elems vox / tet | tet it | time vox / tet | SF vox / tet | u_max vox / tet | warnings |\n|---|---|---|---|---|---|---|");
+    for r in &rows {
+        eprintln!("{r}");
+    }
+    assert!(failures.is_empty(), "tet10 robustness failures:\n{}", failures.join("\n"));
 }
 
 #[test]

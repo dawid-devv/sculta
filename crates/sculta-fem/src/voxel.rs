@@ -230,3 +230,122 @@ fn fill_solid(mesh: &PolyMesh, origin: Vec3, h: f64, nx: usize, ny: usize, nz: u
 
     solid
 }
+
+/// Cut-cell volume fractions: every cell gets the fraction of its volume inside the mesh, estimated with
+/// `sub x sub` X-rays per cell (exact along x). Returns the grid (`solid` = fraction >= `min_frac`; the
+/// parity-rule occupancy is replaced) and the fraction per cell (0 for empty cells).
+pub fn voxelize_frac(mesh: &PolyMesh, h: f64, sub: usize, min_frac: f64) -> Result<(VoxelGrid, Vec<f32>), String> {
+    if !(h.is_finite() && h > 0.0) {
+        return Err(format!("voxel size must be finite and > 0 (got {h})"));
+    }
+    let sub = sub.max(1);
+    let (origin, nx, ny, nz) = grid_for(mesh.aabb(), h)?;
+    let (nys, nzs) = (ny * sub, nz * sub);
+    let hs = h / sub as f64;
+    let ey = 1.371e-7 * h;
+    let ez = 2.713e-7 * h;
+    let mut rows: Vec<Vec<f64>> = vec![Vec::new(); nys * nzs];
+    for fi in 0..mesh.faces.len() {
+        for [ia, ib, ic] in mesh.triangulate_face(fi) {
+            let (a, b, c) = (mesh.verts[ia], mesh.verts[ib], mesh.verts[ic]);
+            let lo = |v: f64, o: f64, e: f64, n: usize| -> usize { (((v - o - e) / hs - 0.5).ceil()).clamp(0.0, n as f64) as usize };
+            let hi = |v: f64, o: f64, e: f64, n: usize| -> isize { (((v - o - e) / hs - 0.5).floor()).min(n as f64 - 1.0) as isize };
+            let (j0, j1) = (lo(a.y.min(b.y).min(c.y), origin.y, ey, nys), hi(a.y.max(b.y).max(c.y), origin.y, ey, nys));
+            let (k0, k1) = (lo(a.z.min(b.z).min(c.z), origin.z, ez, nzs), hi(a.z.max(b.z).max(c.z), origin.z, ez, nzs));
+            if j1 < j0 as isize || k1 < k0 as isize {
+                continue;
+            }
+            let (d1y, d1z, d2y, d2z) = (b.y - a.y, b.z - a.z, c.y - a.y, c.z - a.z);
+            let det = d1y * d2z - d1z * d2y;
+            if det.abs() < 1e-30 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            for k in k0..=(k1 as usize) {
+                let pz = origin.z + (k as f64 + 0.5) * hs + ez;
+                for j in j0..=(j1 as usize) {
+                    let py = origin.y + (j as f64 + 0.5) * hs + ey;
+                    let (ry, rz) = (py - a.y, pz - a.z);
+                    let u = (ry * d2z - rz * d2y) * inv;
+                    let v = (d1y * rz - d1z * ry) * inv;
+                    if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                        rows[k * nys + j].push(a.x + u * (b.x - a.x) + v * (c.x - a.x));
+                    }
+                }
+            }
+        }
+    }
+    let mut frac = vec![0.0f32; nx * ny * nz];
+    let w = 1.0 / (sub * sub) as f64;
+    for kk in 0..nzs {
+        for jj in 0..nys {
+            let row = &mut rows[kk * nys + jj];
+            if row.len() < 2 {
+                continue;
+            }
+            row.sort_by(f64::total_cmp);
+            let base = nx * (jj / sub + ny * (kk / sub));
+            for pair in row.chunks_exact(2) {
+                let (x0, x1) = (pair[0], pair[1]);
+                let i0 = (((x0 - origin.x) / h).floor().max(0.0)) as usize;
+                let i1 = (((x1 - origin.x) / h).floor().max(0.0) as usize).min(nx - 1);
+                for i in i0..=i1 {
+                    let xs = origin.x + i as f64 * h;
+                    let ov = (x1.min(xs + h) - x0.max(xs)).max(0.0);
+                    frac[base + i] += (ov / h * w) as f32;
+                }
+            }
+        }
+    }
+    let solid: Vec<bool> = frac.iter().map(|&f| f as f64 >= min_frac).collect();
+    for f in frac.iter_mut() {
+        *f = f.min(1.0);
+    }
+    Ok((VoxelGrid { origin, h, nx, ny, nz, solid }, frac))
+}
+
+/// Surface von Mises of element `e`, confirmed by its neighbours: the second largest value among the element and
+/// the boundary elements within 1.5 cells (face and edge neighbours) that share an exposed face direction with it.
+/// A lone boundary cell can read 5-20 % high from the staircase (a sliver of material at the wall); a value that no
+/// neighbour on the same surface reaches is not reported as the peak. Unlike a patch mean this does not lower a
+/// genuine peak on a steep gradient (Kirsch hole: mean -4...-6 points, this value = single-cell peak). Elements
+/// without an exposed face, or without such neighbours, return their own value.
+pub fn confirmed_surface_vm(grid: &VoxelGrid, cell_elem: &[u32], elem_cell: &[usize], vm_surf: &[f64], e: usize) -> f64 {
+    let exposed = |i: isize, j: isize, k: isize| -> [bool; 6] {
+        let mut f = [false; 6];
+        for (d, o) in [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]].iter().enumerate() {
+            f[d] = !grid.is_solid_signed(i + o[0], j + o[1], k + o[2]);
+        }
+        f
+    };
+    let (ci, cj, ck) = grid.cell_ijk(elem_cell[e]);
+    let (ci, cj, ck) = (ci as isize, cj as isize, ck as isize);
+    let mine = exposed(ci, cj, ck);
+    if !mine.iter().any(|&b| b) {
+        return vm_surf[e];
+    }
+    let mut vals = vec![vm_surf[e]];
+    for dk in -1isize..=1 {
+        for dj in -1isize..=1 {
+            for di in -1isize..=1 {
+                if (di, dj, dk) == (0, 0, 0) || di * di + dj * dj + dk * dk > 2 {
+                    continue;
+                }
+                let (i, j, k) = (ci + di, cj + dj, ck + dk);
+                if !grid.is_solid_signed(i, j, k) {
+                    continue;
+                }
+                let ne = cell_elem[grid.cell_index(i as usize, j as usize, k as usize)];
+                if ne == u32::MAX {
+                    continue;
+                }
+                let theirs = exposed(i, j, k);
+                if (0..6).any(|d| mine[d] && theirs[d]) {
+                    vals.push(vm_surf[ne as usize]);
+                }
+            }
+        }
+    }
+    vals.sort_by(|a, b| b.total_cmp(a));
+    vals.get(1).copied().unwrap_or(vals[0])
+}
