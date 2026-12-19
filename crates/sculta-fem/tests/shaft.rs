@@ -84,10 +84,10 @@ fn gear_deflection() -> f64 {
 fn options(voxel: f64) -> FemOptions {
     FemOptions {
         material: "c45".into(),
-        fix_axes: BEARINGS.iter().map(|b| AxisFix::parse(b).unwrap()).collect(),
+        fix_axes: BEARINGS.iter().map(|b| AxisFix::parse(b).expect("valid axis-fix spec")).collect(),
         loads: vec![
-            Load::parse_torque("r<11&z>185:0,0,100").unwrap(),
-            Load::parse_torque("r>14&z>59&z<81:0,0,-100").unwrap(),
+            Load::parse_torque("r<11&z>185:0,0,100").expect("valid load spec"),
+            Load::parse_torque("r>14&z>59&z<81:0,0,-100").expect("valid load spec"),
         ],
         load: "r>14&z>59&z<81&x>1".into(),
         force: [-F, 0.0, 0.0],

@@ -17,7 +17,7 @@ fn profile() -> Vec<(f64, f64)> {
     let nums: Vec<f64> = SRC[a..b]
         .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
         .filter(|t| !t.is_empty() && *t != "-" && *t != ".")
-        .map(|t| t.parse().unwrap())
+        .map(|t| t.parse().expect("numeric token in the profile"))
         .collect();
     nums.chunks(2).map(|c| (c[0], c[1])).collect() // (r, z)
 }

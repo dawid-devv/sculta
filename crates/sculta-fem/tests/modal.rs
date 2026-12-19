@@ -8,7 +8,7 @@ const RHO: f64 = 7850.0;
 
 fn cantilever(voxel: f64, modes: usize) -> sculta_fem::ModalSolution {
     let opts = FemOptions { fix: "min_x".into(), voxel: Some(voxel), modes, ..FemOptions::default() };
-    let (_, a) = analyze_script_full_with_roots("units(\"mm\")\nbeam = box(200, 20, 10)\n", None, &opts, &[]).unwrap();
+    let (_, a) = analyze_script_full_with_roots("units(\"mm\")\nbeam = box(200, 20, 10)\n", None, &opts, &[]).expect("analysis succeeds");
     assert!(a.cases.is_empty());
     a.modal.expect("modal result")
 }

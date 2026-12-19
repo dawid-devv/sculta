@@ -87,7 +87,7 @@ fn axis_parents(i: u32) -> ([(u32, f64); 2], usize) {
     if i % 2 == 0 {
         ([(i / 2, 1.0), (0, 0.0)], 1)
     } else {
-        ([((i - 1) / 2, 0.5), ((i + 1) / 2, 0.5)], 2)
+        ([((i - 1) / 2, 0.5), (i.div_ceil(2), 0.5)], 2)
     }
 }
 
@@ -416,7 +416,7 @@ impl Multigrid {
                 }
             } else {
                 // Generic Galerkin product with the previous stencil level.
-                let prev = levels.last().unwrap();
+                let prev = levels.last().expect("the fine level is pushed before coarsening");
                 for f in 0..prev.n {
                     let (fa, fb) = (t.start[f] as usize, t.start[f + 1] as usize);
                     for s in 0..27 {
@@ -465,7 +465,7 @@ impl Multigrid {
         }
 
         // Dense factorisation of the coarsest level (tiny regularisation for free rigid modes).
-        let last = levels.last().unwrap();
+        let last = levels.last().expect("the fine level is pushed before coarsening");
         let n = 3 * last.n;
         if n > 4 * COARSEST_DOFS {
             return None;
@@ -523,9 +523,9 @@ impl Multigrid {
         }
         self.vcycle(0, &rc, &mut xc);
         prolong_add(&self.transfers[0], &xc, z);
-        for i in 0..n0 {
-            if self.fixed0[i] {
-                z[i] = 0.0;
+        for (zi, &fx) in z.iter_mut().zip(&self.fixed0).take(n0) {
+            if fx {
+                *zi = 0.0;
             }
         }
         op.apply(z, &mut az);
@@ -540,9 +540,9 @@ impl Multigrid {
         let n = 3 * lv.n;
         if l + 1 == self.levels.len() {
             chol_solve(&self.chol, self.chol_n, b, x);
-            for i in 0..n {
-                if lv.fixed[i] {
-                    x[i] = 0.0;
+            for (xi, &fx) in x.iter_mut().zip(&lv.fixed).take(n) {
+                if fx {
+                    *xi = 0.0;
                 }
             }
             return;
@@ -564,9 +564,9 @@ impl Multigrid {
         let mut xc = vec![0.0; 3 * next.n];
         self.vcycle(l + 1, &rc, &mut xc);
         prolong_add(&self.transfers[l + 1], &xc, x);
-        for i in 0..n {
-            if lv.fixed[i] {
-                x[i] = 0.0;
+        for (xi, &fx) in x.iter_mut().zip(&lv.fixed).take(n) {
+            if fx {
+                *xi = 0.0;
             }
         }
         lv.matvec(x, &mut ax);

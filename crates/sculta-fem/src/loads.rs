@@ -270,7 +270,7 @@ pub fn assemble(m: &Model, loads: &[Load]) -> Result<Assembled> {
                         let mut c = Vec3::new(0.0, 0.0, 0.0);
                         for (n, &w) in fs.weight.iter().enumerate() {
                             if w > 0.0 {
-                                c = c + node_pos(m, n) * w;
+                                c += node_pos(m, n) * w;
                             }
                         }
                         c / w_sum
@@ -338,7 +338,7 @@ pub fn assemble(m: &Model, loads: &[Load]) -> Result<Assembled> {
             force[0] += fv.x;
             force[1] += fv.y;
             force[2] += fv.z;
-            moment = moment + (node_pos(m, n) * m.unit_m).cross(fv);
+            moment += (node_pos(m, n) * m.unit_m).cross(fv);
         }
         summaries.push(LoadSummary {
             kind: load.kind().to_string(),
@@ -367,7 +367,7 @@ pub fn assemble(m: &Model, loads: &[Load]) -> Result<Assembled> {
         force_n[0] += fv.x;
         force_n[1] += fv.y;
         force_n[2] += fv.z;
-        moment = moment + (node_pos(m, n) * m.unit_m).cross(fv);
+        moment += (node_pos(m, n) * m.unit_m).cross(fv);
     }
     if abs_sum == 0.0 {
         return Err(FemError::Model("the loads vanish: every loaded node is clamped".into()));

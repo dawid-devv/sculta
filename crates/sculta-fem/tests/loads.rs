@@ -79,7 +79,7 @@ fn coordinate_selectors_need_every_vertex_inside() {
     }
     // Strict bound exactly on a feature edge matches nothing; whitespace and case are tolerated; garbage stays an error.
     assert!(parse_selector("z>4").unwrap().select(&mesh).is_empty());
-    assert!(parse_selector(" Z > 3.9 ").unwrap().select(&mesh).len() >= 1);
+    assert!(!parse_selector(" Z > 3.9 ").unwrap().select(&mesh).is_empty());
     assert!(parse_selector("x>abc").is_err() && parse_selector("x>nan").is_err());
 }
 
@@ -177,9 +177,9 @@ fn lame_ratios(vox: f64) -> (f64, f64) {
     let (mesh, sol) = analyze_script(
         "units(\"mm\")\ntube = pipe(20, 10, 120)\n",
         None,
-        &opts("bottom", vec![Load::parse_pressure("r<15:10").unwrap()], vox),
+        &opts("bottom", vec![Load::parse_pressure("r<15:10").expect("valid load spec")], vox),
     )
-    .unwrap();
+    .expect("analysis succeeds");
     log("lame", &sol);
     assert!(sol.report.converged);
 
@@ -285,7 +285,7 @@ fn kirsch_kt(voxel: f64) -> (f64, f64) {
         voxel: Some(voxel),
         ..FemOptions::default()
     };
-    let (mesh, sol) = analyze_script(script, None, &o).unwrap();
+    let (mesh, sol) = analyze_script(script, None, &o).expect("analysis succeeds");
     log(&format!("kirsch h={voxel}"), &sol);
     let vol = mesh.signed_volume().abs();
     assert!((vol - (100_000.0 - std::f64::consts::PI * 25.0 * 5.0)).abs() < 100.0, "hole not through: vol {vol}");

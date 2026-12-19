@@ -475,8 +475,8 @@ impl FemSolution {
                         * (if dj == 0 { 1.0 - fy } else { fy })
                         * (if dk == 0 { 1.0 - fz } else { fz });
                     let b = 3 * n as usize;
-                    for c in 0..3 {
-                        acc[c] += w * self.disp[b + c];
+                    for (c, a) in acc.iter_mut().enumerate() {
+                        *a += w * self.disp[b + c];
                     }
                     wsum += w;
                 }
@@ -624,7 +624,8 @@ pub fn analyze_assembly(parts: &[(String, PolyMesh)], unit: Unit, opts: &FemOpti
             })?,
             None => resolve_material(opts)?,
         });
-        if !(m.signed_volume().abs() > 0.0) {
+        let vol = m.signed_volume().abs();
+        if vol.is_nan() || vol <= 0.0 {
             return Err(FemError::Mesh(format!("part '{name}' has zero volume (is it closed?)")));
         }
     }
@@ -743,7 +744,7 @@ fn run_analysis(
         Some(a) => a.meshes.iter().map(|m| m.signed_volume().abs()).sum(),
         None => mesh.signed_volume().abs(),
     };
-    if !(mesh_vol > 0.0) {
+    if mesh_vol.is_nan() || mesh_vol <= 0.0 {
         return Err(FemError::Mesh("part has zero volume (is it closed?)".into()));
     }
     let mut warnings = Vec::new();
@@ -910,8 +911,8 @@ fn run_analysis(
             for g in face_nodes(&grid, i, j, k, d) {
                 let n = node_map[g];
                 if n != u32::MAX {
-                    for a in 0..3 {
-                        axis_fixed[n as usize][a] |= af.axes[a];
+                    for (fixed, on) in axis_fixed[n as usize].iter_mut().zip(af.axes.iter()) {
+                        *fixed |= *on;
                     }
                     if af.radial {
                         radial_node[n as usize] = true;
@@ -1425,7 +1426,7 @@ fn run_analysis(
     let mut sols = Vec::with_capacity(outs.len());
     for (i, (disp, stress, vm, stress_surf, vm_surf, report)) in outs.into_iter().enumerate() {
         let (grid, cell_elem, elem_cell, node_map, node_grid) =
-            if i == last { tail.take().unwrap() } else { tail.as_ref().unwrap().clone() };
+            if i == last { tail.take() } else { tail.clone() }.expect("grid data is kept until the last case");
         sols.push(FemSolution { grid, unit, cell_elem, elem_cell, node_map, node_grid, disp, stress, vm, stress_surf, vm_surf, report });
     }
     Ok((sols, modal_sol))
@@ -1633,11 +1634,11 @@ fn project_tangential(s: &[f64; 6], n: [f64; 3]) -> [f64; 6] {
     let m = [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]];
     let p = |i: usize, j: usize| (if i == j { 1.0 } else { 0.0 }) - n[i] * n[j];
     let mut t = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            for a in 0..3 {
-                for b in 0..3 {
-                    t[i][j] += p(i, a) * m[a][b] * p(b, j);
+    for (i, ti) in t.iter_mut().enumerate() {
+        for (j, tij) in ti.iter_mut().enumerate() {
+            for (a, ma) in m.iter().enumerate() {
+                for (b, mab) in ma.iter().enumerate() {
+                    *tij += p(i, a) * mab * p(b, j);
                 }
             }
         }
@@ -1804,7 +1805,7 @@ pub fn analyze_script_full_with_roots(
         sol.report.part = Some(name.clone());
     }
     if let Some(m) = a.modal.as_mut() {
-        m.report.part = Some(name.clone());
+        m.report.part = Some(name);
     }
     Ok((mesh, a))
 }

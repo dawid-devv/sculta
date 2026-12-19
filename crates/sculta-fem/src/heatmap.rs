@@ -281,7 +281,7 @@ pub fn render_deformed_png(
     let factor = if umax_m > 0.0 && umax_m.is_finite() && diag_m > 0.0 { 0.05 * diag_m / umax_m } else { 1.0 };
     for v in hm.verts.iter_mut() {
         let u = sol.displacement_interp(*v);
-        *v = *v + Vec3::new(u[0], u[1], u[2]) * (factor / m_per_unit);
+        *v += Vec3::new(u[0], u[1], u[2]) * (factor / m_per_unit);
     }
     let png = render_view_png_bytes(&hm, size, view).map_err(FemError::Render)?;
     Ok((png, factor))

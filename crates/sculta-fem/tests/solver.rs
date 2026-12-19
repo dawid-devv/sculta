@@ -73,8 +73,8 @@ mod mg {
     }
 
     fn compare(code: &str, o: FemOptions, with_u: bool) {
-        let jac = analyze_script(code, None, &FemOptions { precond: Precond::Jacobi, ..o.clone() }).unwrap().1;
-        let mgs = analyze_script(code, None, &FemOptions { precond: Precond::Mg, ..o }).unwrap().1;
+        let jac = analyze_script(code, None, &FemOptions { precond: Precond::Jacobi, ..o.clone() }).expect("analysis succeeds").1;
+        let mgs = analyze_script(code, None, &FemOptions { precond: Precond::Mg, ..o }).expect("analysis succeeds").1;
         let (a, b) = (&jac.report, &mgs.report);
         eprintln!(
             "[mg] iterations jacobi {} ({}) vs mg {} ({}); u_max {:.6e} vs {:.6e}, p99 {:.5} vs {:.5}",

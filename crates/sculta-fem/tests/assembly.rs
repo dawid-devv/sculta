@@ -7,7 +7,7 @@ use sculta_fem::{analyze_script_full_with_roots, FemOptions, FemSolution, PartSp
 
 fn run(src: &str, parts: &[(&str, Option<&str>)], mut opts: FemOptions) -> sculta_fem::Analysis {
     opts.parts = parts.iter().map(|(n, m)| PartSpec { name: n.to_string(), mat: m.map(str::to_string) }).collect();
-    analyze_script_full_with_roots(src, None, &opts, &[]).unwrap().1
+    analyze_script_full_with_roots(src, None, &opts, &[]).expect("analysis succeeds").1
 }
 
 fn pct(measured: f64, expected: f64) -> f64 {

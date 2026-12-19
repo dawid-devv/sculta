@@ -17,78 +17,79 @@ fn base(fix: &str, load: &str, force: [f64; 3]) -> FemOptions {
 }
 
 fn cases() -> Vec<Case> {
-    let mut v = Vec::new();
+    let v = vec![
     // Involute spur gear: bore fixed, tangential torque on the teeth.
-    v.push(Case {
+    Case {
         name: "gear z20 m2 bore5",
         code: "units(\"mm\")\ngear1 = gear(20, module=2, h=10, bore=5)\n",
         opts: FemOptions {
-            loads: vec![Load::parse_torque("r>18:0,0,5").unwrap()],
+            loads: vec![Load::parse_torque("r>18:0,0,5").expect("valid load spec")],
             ..base("r<6", "", [0.0; 3])
         },
-    });
+    },
     // Hex bolt with helical thread: head underside fixed, tension on the shank end.
-    v.push(Case {
+    Case {
         name: "threaded hex bolt",
         code: "units(\"mm\")\n_head = cyl(7, 4, segs=6, z0=0)\n_shank = thread(3.2, 4.2, 1.6, 6) | align_z0(3.8)\nbolt = _head | add(_shank)\n",
         opts: base("z<0.1", "z>13.2", [0.0, 0.0, 2000.0]),
-    });
+    },
     // Thin-walled beveled enclosure, open top; side wall pressed in.
-    v.push(Case {
+    Case {
         name: "enclosure shell 1.5",
         code: "units(\"mm\")\nenc = box(60, 40, 25, z0=0) | bevel(vertical, 4, segs=3) | shell(1.5, open_top=true)\n",
         opts: FemOptions {
-            loads: vec![Load::parse_pressure("max_x:0.02").unwrap()],
+            loads: vec![Load::parse_pressure("max_x:0.02").expect("valid load spec")],
             ..base("bottom", "", [0.0; 3])
         },
-    });
+    },
     // Mug: shell body + arc-tube handle, handle loaded downwards, base fixed.
-    v.push(Case {
+    Case {
         name: "mug shell + arc_tube",
         code: "units(\"mm\")\n_body = cyl(25, 50, segs=32, z0=0) | shell(3, open_top=true)\n_handle = arc_tube(center=(24, 0, 25), rx=13, rz=14, start=-85, end=85, r=3.2)\nmug = _body | add(_handle)\n",
         opts: base("z<0.1", "x>30", [0.0, 0.0, -20.0]),
-    });
+    },
     // Flange with a central bore and four batch-cut bolt holes: hole walls clamped, bore pressurised.
-    v.push(Case {
+    Case {
         name: "flange batch holes",
         code: "units(\"mm\")\nflange = box(100, 50, 10)\n  | cut(cyl(12, 25))\n  | cut(cyl(3, 25), at=[(-35,-15,0), (-35,15,0), (35,-15,0), (35,15,0)])\n",
         opts: FemOptions {
-            loads: vec![Load::parse_pressure("r<13:5").unwrap()],
+            loads: vec![Load::parse_pressure("r<13:5").expect("valid load spec")],
             ..base("x>28&x<42|x<-28&x>-42", "", [0.0; 3])
         },
-    });
+    },
     // Revolved pulley, bottom bore ring fixed, torque on the rim.
-    v.push(Case {
+    Case {
         name: "revolve pulley",
         code: "units(\"mm\")\npulley = revolve([(0,0), (5,0), (25,0), (25,6), (12,6), (12,14), (25,14), (25,20), (5,20), (0,20)], segs=48)\n",
         opts: FemOptions {
-            loads: vec![Load::parse_torque("r>24:0,0,20").unwrap()],
+            loads: vec![Load::parse_torque("r>24:0,0,20").expect("valid load spec")],
             ..base("bottom", "", [0.0; 3])
         },
-    });
+    },
     // Loft from a square to a smaller rotated square, base fixed, top loaded sideways.
-    v.push(Case {
+    Case {
         name: "loft square taper",
         code: "units(\"mm\")\npart = loft([(0, [(-10,-10),(10,-10),(10,10),(-10,10)]), (15, [(-8,-8),(8,-8),(8,8),(-8,8)]), (30, [(-5,-5),(5,-5),(5,5),(-5,5)])])\n",
         opts: base("bottom", "top", [100.0, 0.0, 0.0]),
-    });
+    },
     // L-bracket built with add(): vertical leg fixed to the wall, load on the tip of the base leg.
-    v.push(Case {
+    Case {
         name: "L-bracket add",
         code: "units(\"mm\")\nbracket = box(60, 20, 5, z0=0) | add(box(5, 20, 40, z0=0) | move(-27.5, 0, 0))\n",
         opts: base("min_x", "max_x", [0.0, 0.0, -200.0]),
-    });
+    },
     // Shaft-like axis fixity through the public API.
-    v.push(Case {
+    Case {
         name: "revolve bar fix_axes",
         code: "units(\"mm\")\nbar = revolve([(0,0), (2,0), (10,0), (10,4), (10,10), (10,24), (10,36), (10,40), (10,46), (10,50), (2,50), (0,50)], segs=32)\n",
         opts: FemOptions {
             fix: String::new(),
-            fix_axes: vec![AxisFix::parse("r>9&z>3&z<11:r").unwrap(), AxisFix::parse("r<2&z<1:z").unwrap()],
-            loads: vec![Load::parse_torque("r<11&z>49:0,0,10").unwrap(), Load::parse_torque("r>9&z>39&z<47:0,0,-10").unwrap()],
+            fix_axes: vec![AxisFix::parse("r>9&z>3&z<11:r").expect("valid axis-fix spec"), AxisFix::parse("r<2&z<1:z").expect("valid axis-fix spec")],
+            loads: vec![Load::parse_torque("r<11&z>49:0,0,10").expect("valid load spec"), Load::parse_torque("r>9&z>39&z<47:0,0,-10").expect("valid load spec")],
             ..base("", "r>9&z>20&z<40&x>1", [-300.0, 0.0, 0.0])
         },
-    });
+    },
+    ];
     v
 }
 

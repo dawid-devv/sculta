@@ -40,8 +40,8 @@ impl Block {
         let s = cols.len();
         let mut b = Block::zeros(n, s);
         for (j, c) in cols.iter().enumerate() {
-            for i in 0..n {
-                b.d[i * s + j] = c[i];
+            for (i, ci) in c.iter().enumerate().take(n) {
+                b.d[i * s + j] = *ci;
             }
         }
         b
@@ -284,7 +284,7 @@ pub struct RawModes {
 
 /// Lowest `p` eigenpairs of the free-DOF problem. The first `n_conv` must converge to `tol`; the rest of the
 /// block only speeds convergence up (guard vectors).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mirrors the solver inputs; bundling them would only add a struct")]
 pub fn lobpcg(
     op: &HexOperator<'_>,
     mg: Option<&Multigrid>,
@@ -502,8 +502,8 @@ pub fn compute(inp: &ModalInput<'_>) -> ModalOutput {
     let total: f64 = (0..n_nodes).map(|n| inp.mass[3 * n]).sum();
     let mut c = [0.0; 3];
     for n in 0..n_nodes {
-        for a in 0..3 {
-            c[a] += inp.mass[3 * n] * inp.pos[n][a];
+        for (a, ca) in c.iter_mut().enumerate() {
+            *ca += inp.mass[3 * n] * inp.pos[n][a];
         }
     }
     if total > 0.0 {

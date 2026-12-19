@@ -67,7 +67,7 @@ fn axial_bar_matches_hooke() {
 }
 
 fn cantilever(voxel: f64) -> (sculta_core::PolyMesh, FemSolution) {
-    analyze_script(BEAM, None, &opts("min_x", "max_x", [0.0, 0.0, -100.0], Some(voxel))).unwrap()
+    analyze_script(BEAM, None, &opts("min_x", "max_x", [0.0, 0.0, -100.0], Some(voxel))).expect("analysis succeeds")
 }
 
 #[test]

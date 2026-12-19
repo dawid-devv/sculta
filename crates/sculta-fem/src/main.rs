@@ -292,7 +292,7 @@ fn run(args: &[String]) -> Result<i32, CliErr> {
 }
 
 /// `--modes N`: vibration modes, plus the static cases when loads are given.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one parameter per CLI option group; a struct would only move the list")]
 fn run_modal(
     src: &str,
     part: Option<&str>,

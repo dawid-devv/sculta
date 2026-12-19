@@ -11,7 +11,7 @@ fn call(req: Value, roots: &[PathBuf]) -> Value {
 
 fn tool_text(resp: &Value) -> (&str, bool) {
     let r = &resp["result"];
-    (r["content"][0]["text"].as_str().expect("text content"), r["isError"].as_bool().unwrap())
+    (r["content"][0]["text"].as_str().expect("text content"), r["isError"].as_bool().expect("isError is a bool"))
 }
 
 #[test]
