@@ -1,0 +1,376 @@
+//! Load cases: total force, pressure, torque and self-weight, superposed into one nodal vector.
+//!
+//! All loads are applied to the free nodes only; load that would land on a clamped node goes
+//! straight into the support and is dropped (so the reported totals are what the solve sees).
+
+use crate::bc::{face_nodes, parse_selector, select_boundary_faces, DIRS};
+use crate::voxel::VoxelGrid;
+use crate::{FemError, Result};
+use sculta_core::math::Vec3;
+use sculta_core::PolyMesh;
+use serde::Serialize;
+
+#[derive(Debug, Clone)]
+pub enum Load {
+    /// Total force (N) spread over the exposed voxel faces of `sel` by area.
+    Force { sel: String, force: [f64; 3] },
+    /// Pressure (MPa) pushing into the part on every exposed voxel face of `sel`.
+    Pressure { sel: String, mpa: f64 },
+    /// Torque (N·m) about an axis through `at` (model units; default the centroid of the
+    /// selected nodes) as tangential forces on the nodes of `sel`.
+    Torque { sel: String, t_nm: [f64; 3], at: Option<[f64; 3]> },
+    /// Self-weight with acceleration `g` (m/s²) and the material density.
+    Gravity { g: [f64; 3] },
+}
+
+/// Net effect of one load as applied to the free nodes (moment about the model origin).
+#[derive(Debug, Clone, Serialize)]
+pub struct LoadSummary {
+    pub kind: String,
+    pub selector: Option<String>,
+    pub faces: usize,
+    pub force_n: [f64; 3],
+    pub moment_nm: [f64; 3],
+}
+
+/// Everything `assemble` needs to know about the discretisation.
+pub struct Model<'a> {
+    pub mesh: &'a PolyMesh,
+    pub grid: &'a VoxelGrid,
+    pub node_map: &'a [u32],
+    pub node_grid: &'a [usize],
+    pub elems: &'a [[u32; 8]],
+    pub fixed: &'a [bool],
+    /// Metres per model unit.
+    pub unit_m: f64,
+    /// kg/m³ (uniform; used when `elem_density` is `None`).
+    pub density: f64,
+    /// kg/m³ per element (assemblies with per-part materials).
+    pub elem_density: Option<&'a [f64]>,
+}
+
+pub struct Assembled {
+    /// Nodal load vector in N, 3 per compact node.
+    pub f: Vec<f64>,
+    pub summaries: Vec<LoadSummary>,
+    pub loaded_nodes: usize,
+    pub force_n: [f64; 3],
+    pub moment_nm: [f64; 3],
+    /// Σ |f_i| over all nodes (scale for equilibrium errors).
+    pub abs_sum: f64,
+    pub warnings: Vec<String>,
+    /// Exposed voxel faces `(cell, dir)` that carry a force / pressure / torque load.
+    pub loaded_faces: Vec<(usize, usize)>,
+}
+
+fn parse_vec3(s: &str, what: &str) -> std::result::Result<[f64; 3], String> {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!("{what} expects 3 comma-separated numbers (got '{s}')"));
+    }
+    let mut v = [0.0; 3];
+    for (slot, p) in v.iter_mut().zip(&parts) {
+        *slot = p
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("{what}: '{p}' is not a finite number"))?;
+    }
+    Ok(v)
+}
+
+impl Load {
+    /// `SEL:MPA`, e.g. `r<15:10` or `tag:bore:2.5`.
+    pub fn parse_pressure(s: &str) -> std::result::Result<Self, String> {
+        let (sel, v) = s.rsplit_once(':').ok_or_else(|| format!("pressure expects SEL:MPA (got '{s}')"))?;
+        let mpa = v
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("pressure: '{v}' is not a number"))?;
+        Ok(Load::Pressure { sel: sel.trim().to_string(), mpa })
+    }
+
+    /// `SEL:Tx,Ty,Tz` or `SEL:Tx,Ty,Tz@x,y,z` (axis point in model units).
+    pub fn parse_torque(s: &str) -> std::result::Result<Self, String> {
+        let (head, at) = match s.rsplit_once('@') {
+            Some((h, a)) => (h, Some(parse_vec3(a, "torque axis point")?)),
+            None => (s, None),
+        };
+        let (sel, v) = head
+            .rsplit_once(':')
+            .ok_or_else(|| format!("torque expects SEL:Tx,Ty,Tz[@x,y,z] (got '{s}')"))?;
+        Ok(Load::Torque { sel: sel.trim().to_string(), t_nm: parse_vec3(v, "torque")?, at })
+    }
+
+    /// `gx,gy,gz` in m/s².
+    pub fn parse_gravity(s: &str) -> std::result::Result<Self, String> {
+        Ok(Load::Gravity { g: parse_vec3(s, "gravity")? })
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Load::Force { .. } => "force",
+            Load::Pressure { .. } => "pressure",
+            Load::Torque { .. } => "torque",
+            Load::Gravity { .. } => "gravity",
+        }
+    }
+
+    fn selector(&self) -> Option<&str> {
+        match self {
+            Load::Force { sel, .. } | Load::Pressure { sel, .. } | Load::Torque { sel, .. } => Some(sel),
+            Load::Gravity { .. } => None,
+        }
+    }
+
+    /// Reject non-finite or all-zero magnitudes before any work is done.
+    pub fn validate(&self) -> Result<()> {
+        let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
+        match self {
+            Load::Force { force, .. } => {
+                if !finite(force) {
+                    return Err(FemError::Input("force must be finite".into()));
+                }
+                if force.iter().all(|&v| v == 0.0) {
+                    return Err(FemError::Input("force is zero".into()));
+                }
+            }
+            Load::Pressure { mpa, .. } => {
+                if !mpa.is_finite() || *mpa == 0.0 {
+                    return Err(FemError::Input("pressure must be finite and non-zero".into()));
+                }
+            }
+            Load::Torque { t_nm, at, .. } => {
+                if !finite(t_nm) || t_nm.iter().all(|&v| v == 0.0) {
+                    return Err(FemError::Input("torque must be finite and non-zero".into()));
+                }
+                if at.is_some_and(|a| !finite(&a)) {
+                    return Err(FemError::Input("torque axis point must be finite".into()));
+                }
+            }
+            Load::Gravity { g } => {
+                if !finite(g) || g.iter().all(|&v| v == 0.0) {
+                    return Err(FemError::Input("gravity must be finite and non-zero".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exposed voxel faces of a selector, with per-node area weights over the free nodes.
+struct FaceLoadSet {
+    faces: Vec<(usize, usize)>,
+    mesh_faces: usize,
+    /// Weight per compact node (0.25 per adjacent selected face corner); clamped nodes get 0.
+    weight: Vec<f64>,
+    dropped: usize,
+}
+
+fn face_set(m: &Model, sel: &str, n_nodes: usize) -> Result<FaceLoadSet> {
+    let parsed = parse_selector(sel).map_err(|e| FemError::Input(format!("load: {e}")))?;
+    let bs = select_boundary_faces(m.mesh, m.grid, &parsed);
+    if bs.faces.is_empty() {
+        return Err(FemError::Model(crate::bc::no_faces_message("load", sel, bs.mesh_faces, m.grid.h)));
+    }
+    let mut weight = vec![0.0; n_nodes];
+    let mut dropped = 0;
+    for &(cell, d) in &bs.faces {
+        let (i, j, k) = m.grid.cell_ijk(cell);
+        for g in face_nodes(m.grid, i, j, k, d) {
+            let n = m.node_map[g];
+            if n == u32::MAX {
+                continue;
+            }
+            if m.fixed[n as usize] {
+                dropped += 1;
+            } else {
+                weight[n as usize] += 0.25;
+            }
+        }
+    }
+    Ok(FaceLoadSet { faces: bs.faces, mesh_faces: bs.mesh_faces, weight, dropped })
+}
+
+fn node_pos(m: &Model, n: usize) -> Vec3 {
+    m.grid.node_pos(m.node_grid[n])
+}
+
+/// Build the nodal load vector for all loads.
+pub fn assemble(m: &Model, loads: &[Load]) -> Result<Assembled> {
+    let n_nodes = m.node_grid.len();
+    let mut f = vec![0.0; 3 * n_nodes];
+    let mut summaries = Vec::new();
+    let mut warnings = Vec::new();
+    let mut loaded_faces: Vec<(usize, usize)> = Vec::new();
+    let h_m = m.grid.h * m.unit_m;
+
+    for load in loads {
+        let mut fl = vec![0.0; 3 * n_nodes];
+        let mut faces = 0usize;
+        match load {
+            Load::Force { sel, force } => {
+                let fs = face_set(m, sel, n_nodes)?;
+                loaded_faces.extend_from_slice(&fs.faces);
+                faces = fs.mesh_faces;
+                let w_sum: f64 = fs.weight.iter().sum();
+                if w_sum == 0.0 {
+                    return Err(FemError::Model("every load node is also fixed; the load would vanish".into()));
+                }
+                for (n, &w) in fs.weight.iter().enumerate() {
+                    for c in 0..3 {
+                        fl[3 * n + c] = force[c] * w / w_sum;
+                    }
+                }
+                if fs.dropped > 0 {
+                    warnings.push(format!(
+                        "{} load-face corners of '{sel}' coincide with fixed nodes; their share went to free nodes",
+                        fs.dropped
+                    ));
+                }
+            }
+            Load::Pressure { sel, mpa } => {
+                let fs = face_set(m, sel, n_nodes)?;
+                loaded_faces.extend_from_slice(&fs.faces);
+                faces = fs.mesh_faces;
+                let per_corner = 0.25 * mpa * 1e6 * h_m * h_m;
+                for &(cell, d) in &fs.faces {
+                    let (i, j, k) = m.grid.cell_ijk(cell);
+                    for g in face_nodes(m.grid, i, j, k, d) {
+                        let n = m.node_map[g];
+                        if n == u32::MAX || m.fixed[n as usize] {
+                            continue;
+                        }
+                        for c in 0..3 {
+                            // Pressure pushes into the part: against the outward face normal.
+                            fl[3 * n as usize + c] -= per_corner * DIRS[d][c] as f64;
+                        }
+                    }
+                }
+                if fs.dropped > 0 {
+                    warnings.push(format!(
+                        "{} pressure-face corners of '{sel}' lie on fixed nodes and are absorbed by the support",
+                        fs.dropped
+                    ));
+                }
+            }
+            Load::Torque { sel, t_nm, at } => {
+                let fs = face_set(m, sel, n_nodes)?;
+                loaded_faces.extend_from_slice(&fs.faces);
+                faces = fs.mesh_faces;
+                let w_sum: f64 = fs.weight.iter().sum();
+                if w_sum == 0.0 {
+                    return Err(FemError::Model("every torque node is also fixed; the load would vanish".into()));
+                }
+                let centre = match at {
+                    Some(a) => Vec3::new(a[0], a[1], a[2]),
+                    None => {
+                        let mut c = Vec3::new(0.0, 0.0, 0.0);
+                        for (n, &w) in fs.weight.iter().enumerate() {
+                            if w > 0.0 {
+                                c = c + node_pos(m, n) * w;
+                            }
+                        }
+                        c / w_sum
+                    }
+                };
+                let t = Vec3::new(t_nm[0], t_nm[1], t_nm[2]);
+                let t_hat = t.normalized();
+                let mut s = 0.0;
+                let mut rperp = vec![Vec3::new(0.0, 0.0, 0.0); n_nodes];
+                for (n, &w) in fs.weight.iter().enumerate() {
+                    if w > 0.0 {
+                        let r = (node_pos(m, n) - centre) * m.unit_m;
+                        let rp = r - t_hat * r.dot(t_hat);
+                        s += w * rp.len_sq();
+                        rperp[n] = rp;
+                    }
+                }
+                if s < 1e-24 {
+                    return Err(FemError::Model("torque selector lies on the torque axis; no lever arm".into()));
+                }
+                for (n, &w) in fs.weight.iter().enumerate() {
+                    if w > 0.0 {
+                        let fv = t.cross(rperp[n]) * (w / s);
+                        fl[3 * n] = fv.x;
+                        fl[3 * n + 1] = fv.y;
+                        fl[3 * n + 2] = fv.z;
+                    }
+                }
+                if fs.dropped > 0 {
+                    warnings.push(format!(
+                        "{} torque-face corners of '{sel}' lie on fixed nodes and carry no load",
+                        fs.dropped
+                    ));
+                }
+            }
+            Load::Gravity { g } => {
+                let min_rho = m.elem_density.map_or(m.density, |d| d.iter().copied().fold(f64::INFINITY, f64::min));
+                if !(min_rho.is_finite() && min_rho > 0.0) {
+                    return Err(FemError::Input(
+                        "gravity needs a material density > 0 (set density for custom materials)".into(),
+                    ));
+                }
+                for (e, el) in m.elems.iter().enumerate() {
+                    let per_node = m.elem_density.map_or(m.density, |d| d[e]) * h_m * h_m * h_m / 8.0;
+                    for &node in el {
+                        let n = node as usize;
+                        if m.fixed[n] {
+                            continue;
+                        }
+                        for c in 0..3 {
+                            fl[3 * n + c] += per_node * g[c];
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut force = [0.0; 3];
+        let mut moment = Vec3::new(0.0, 0.0, 0.0);
+        for n in 0..n_nodes {
+            let fv = Vec3::new(fl[3 * n], fl[3 * n + 1], fl[3 * n + 2]);
+            if fv.len_sq() == 0.0 {
+                continue;
+            }
+            force[0] += fv.x;
+            force[1] += fv.y;
+            force[2] += fv.z;
+            moment = moment + (node_pos(m, n) * m.unit_m).cross(fv);
+        }
+        summaries.push(LoadSummary {
+            kind: load.kind().to_string(),
+            selector: load.selector().map(str::to_string),
+            faces,
+            force_n: force,
+            moment_nm: moment.to_array(),
+        });
+        for (a, b) in f.iter_mut().zip(&fl) {
+            *a += b;
+        }
+    }
+
+    let mut force_n = [0.0; 3];
+    let mut moment = Vec3::new(0.0, 0.0, 0.0);
+    let mut abs_sum = 0.0;
+    let mut loaded_nodes = 0;
+    for n in 0..n_nodes {
+        let fv = Vec3::new(f[3 * n], f[3 * n + 1], f[3 * n + 2]);
+        let mag = fv.len();
+        if mag == 0.0 {
+            continue;
+        }
+        loaded_nodes += 1;
+        abs_sum += mag;
+        force_n[0] += fv.x;
+        force_n[1] += fv.y;
+        force_n[2] += fv.z;
+        moment = moment + (node_pos(m, n) * m.unit_m).cross(fv);
+    }
+    if abs_sum == 0.0 {
+        return Err(FemError::Model("the loads vanish: every loaded node is clamped".into()));
+    }
+    Ok(Assembled { f, summaries, loaded_nodes, force_n, moment_nm: moment.to_array(), abs_sum, warnings, loaded_faces })
+}

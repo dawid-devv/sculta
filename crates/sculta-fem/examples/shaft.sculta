@@ -1,0 +1,10 @@
+# Stepped steel shaft along Z (units mm): bearing seats d24 (z 0..20 and 140..160), middle d32 with a
+# gear band at z 60..80, 3 mm shoulder fillets, chamfered drive journal d20 (z 162..190).
+# Check (each bearing is a 2 mm wide radial support ring, `:r` = u.r_hat = 0 about Z, so it holds the shaft
+# radially but does not resist torque or axial motion; one axial stop point at the A end face):
+#   sculta-fem run examples/shaft.sculta --mat c45 --voxel 1.0 \
+#     --fix-axes 'r>11&z>7&z<10:r' --fix-axes 'r>11&z>150&z<153:r' --fix-axes 'r<3&z<1:z' \
+#     --torque 'r<11&z>185:0,0,100' --torque 'r>14&z>59&z<81:0,0,-100' \
+#     --load 'r>14&z>59&z<81&x>1' --force -2000,0,0 --heatmap examples/shaft_heatmap.png
+units("mm")
+shaft = revolve([(0,0), (2,0), (12,0), (12,7.5), (12,9.5), (12,17), (12.1022,17.7765), (12.4019,18.5), (12.8787,19.1213), (13.5,19.5981), (14.2235,19.8978), (15,20), (16,20), (16,60), (16,80), (16,140), (15,140), (14.2235,140.1022), (13.5,140.4019), (12.8787,140.8787), (12.4019,141.5), (12.1022,142.2235), (12,143), (12,150.5), (12,152.5), (12,160), (10,162), (10,190), (2,190), (0,190)], segs=48)

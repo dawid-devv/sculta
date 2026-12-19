@@ -1,0 +1,232 @@
+//! Cell-centred occupancy voxelizer for watertight meshes (X-scanline ray parity).
+
+use sculta_core::math::Vec3;
+use sculta_core::PolyMesh;
+
+/// Regular grid of cubic cells with edge `h` (model units). A cell is solid when its centre
+/// lies inside the mesh.
+#[derive(Debug, Clone)]
+pub struct VoxelGrid {
+    pub origin: Vec3,
+    pub h: f64,
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    pub solid: Vec<bool>,
+}
+
+impl VoxelGrid {
+    #[inline]
+    pub fn cell_index(&self, i: usize, j: usize, k: usize) -> usize {
+        i + self.nx * (j + self.ny * k)
+    }
+
+    #[inline]
+    pub fn cell_ijk(&self, c: usize) -> (usize, usize, usize) {
+        (c % self.nx, (c / self.nx) % self.ny, c / (self.nx * self.ny))
+    }
+
+    #[inline]
+    pub fn node_index(&self, i: usize, j: usize, k: usize) -> usize {
+        i + (self.nx + 1) * (j + (self.ny + 1) * k)
+    }
+
+    #[inline]
+    pub fn node_ijk(&self, n: usize) -> (usize, usize, usize) {
+        let sx = self.nx + 1;
+        let sy = self.ny + 1;
+        (n % sx, (n / sx) % sy, n / (sx * sy))
+    }
+
+    pub fn node_count(&self) -> usize {
+        (self.nx + 1) * (self.ny + 1) * (self.nz + 1)
+    }
+
+    pub fn node_pos(&self, n: usize) -> Vec3 {
+        let (i, j, k) = self.node_ijk(n);
+        self.origin + Vec3::new(i as f64, j as f64, k as f64) * self.h
+    }
+
+    pub fn cell_center(&self, c: usize) -> Vec3 {
+        let (i, j, k) = self.cell_ijk(c);
+        self.origin + Vec3::new(i as f64 + 0.5, j as f64 + 0.5, k as f64 + 0.5) * self.h
+    }
+
+    /// Solid test with signed indices; out-of-grid cells are empty.
+    #[inline]
+    pub fn is_solid_signed(&self, i: isize, j: isize, k: isize) -> bool {
+        if i < 0 || j < 0 || k < 0 {
+            return false;
+        }
+        let (i, j, k) = (i as usize, j as usize, k as usize);
+        if i >= self.nx || j >= self.ny || k >= self.nz {
+            return false;
+        }
+        self.solid[self.cell_index(i, j, k)]
+    }
+
+    /// Cell coordinates (possibly outside the grid) containing `p`.
+    pub fn cell_coords_of(&self, p: Vec3) -> (isize, isize, isize) {
+        let q = (p - self.origin) / self.h;
+        (q.x.floor() as isize, q.y.floor() as isize, q.z.floor() as isize)
+    }
+
+    /// Global node indices of the 8 corners of cell `(i, j, k)` in standard hex order:
+    /// bottom face counter-clockwise (−−−, +−−, ++−, −+−), then the top face.
+    pub fn cell_nodes(&self, i: usize, j: usize, k: usize) -> [usize; 8] {
+        [
+            self.node_index(i, j, k),
+            self.node_index(i + 1, j, k),
+            self.node_index(i + 1, j + 1, k),
+            self.node_index(i, j + 1, k),
+            self.node_index(i, j, k + 1),
+            self.node_index(i + 1, j, k + 1),
+            self.node_index(i + 1, j + 1, k + 1),
+            self.node_index(i, j + 1, k + 1),
+        ]
+    }
+
+    pub fn solid_count(&self) -> usize {
+        self.solid.iter().filter(|&&s| s).count()
+    }
+}
+
+/// Voxelize a closed mesh with cubic cells of edge `h`. The grid is centred on the mesh
+/// bounding box, so box-like parts whose sizes are multiples of `h` align exactly.
+pub fn voxelize(mesh: &PolyMesh, h: f64) -> Result<VoxelGrid, String> {
+    if !(h.is_finite() && h > 0.0) {
+        return Err(format!("voxel size must be finite and > 0 (got {h})"));
+    }
+    let (origin, nx, ny, nz) = grid_for(mesh.aabb(), h)?;
+    let solid = fill_solid(mesh, origin, h, nx, ny, nz);
+    Ok(VoxelGrid { origin, h, nx, ny, nz, solid })
+}
+
+/// Voxelize several closed parts onto ONE shared grid (centred on the union bounding box). Returns the grid
+/// (`solid` = cell centre inside any part), the owner part index of every cell (`u8::MAX` = empty; where
+/// parts overlap the LATER part owns the cell) and the number of cells claimed by more than one part.
+pub fn voxelize_parts(meshes: &[&PolyMesh], h: f64) -> Result<(VoxelGrid, Vec<u8>, usize), String> {
+    if !(h.is_finite() && h > 0.0) {
+        return Err(format!("voxel size must be finite and > 0 (got {h})"));
+    }
+    if meshes.is_empty() || meshes.len() >= u8::MAX as usize {
+        return Err(format!("{} parts: need 1..={}", meshes.len(), u8::MAX - 1));
+    }
+    let mut bb = sculta_core::math::Aabb::empty();
+    for m in meshes {
+        let b = m.aabb();
+        if !b.is_valid() {
+            return Err("a part mesh is empty".into());
+        }
+        bb.min = bb.min.min(b.min);
+        bb.max = bb.max.max(b.max);
+    }
+    let (origin, nx, ny, nz) = grid_for(bb, h)?;
+    let mut owner = vec![u8::MAX; nx * ny * nz];
+    let mut overlaps = 0usize;
+    for (pi, m) in meshes.iter().enumerate() {
+        let solid = fill_solid(m, origin, h, nx, ny, nz);
+        for (c, &s) in solid.iter().enumerate() {
+            if s {
+                if owner[c] != u8::MAX {
+                    overlaps += 1;
+                }
+                owner[c] = pi as u8;
+            }
+        }
+    }
+    let solid = owner.iter().map(|&o| o != u8::MAX).collect();
+    Ok((VoxelGrid { origin, h, nx, ny, nz, solid }, owner, overlaps))
+}
+
+fn grid_for(bb: sculta_core::math::Aabb, h: f64) -> Result<(Vec3, usize, usize, usize), String> {
+    if !bb.is_valid() {
+        return Err("mesh is empty".into());
+    }
+    let size = bb.size();
+    let center = bb.center();
+    let n_of = |s: f64| ((s / h) - 1e-9).ceil().max(1.0) as usize;
+    let (nx, ny, nz) = (n_of(size.x), n_of(size.y), n_of(size.z));
+    let cells = nx.saturating_mul(ny).saturating_mul(nz);
+    if cells > 50_000_000 {
+        return Err(format!("voxel grid {nx}x{ny}x{nz} is too large; increase the voxel size"));
+    }
+    let origin = center - Vec3::new(nx as f64, ny as f64, nz as f64) * (0.5 * h);
+    Ok((origin, nx, ny, nz))
+}
+
+/// Occupancy of the cells whose centre lies inside `mesh` (X-scanline parity).
+fn fill_solid(mesh: &PolyMesh, origin: Vec3, h: f64, nx: usize, ny: usize, nz: usize) -> Vec<bool> {
+    // Tiny deterministic jitter so rays never pass exactly through mesh vertices or edges.
+    let ey = 1.371e-7 * h;
+    let ez = 2.713e-7 * h;
+    let mut rows: Vec<Vec<f64>> = vec![Vec::new(); ny * nz];
+
+    for fi in 0..mesh.faces.len() {
+        for [ia, ib, ic] in mesh.triangulate_face(fi) {
+            let (a, b, c) = (mesh.verts[ia], mesh.verts[ib], mesh.verts[ic]);
+            let ymin = a.y.min(b.y).min(c.y);
+            let ymax = a.y.max(b.y).max(c.y);
+            let zmin = a.z.min(b.z).min(c.z);
+            let zmax = a.z.max(b.z).max(c.z);
+            let lo = |v: f64, o: f64, e: f64, n: usize| -> usize {
+                (((v - o - e) / h - 0.5).ceil()).clamp(0.0, n as f64) as usize
+            };
+            let hi = |v: f64, o: f64, e: f64, n: usize| -> isize {
+                (((v - o - e) / h - 0.5).floor()).min(n as f64 - 1.0) as isize
+            };
+            let (j0, j1) = (lo(ymin, origin.y, ey, ny), hi(ymax, origin.y, ey, ny));
+            let (k0, k1) = (lo(zmin, origin.z, ez, nz), hi(zmax, origin.z, ez, nz));
+            if j1 < j0 as isize || k1 < k0 as isize {
+                continue;
+            }
+            // Barycentric setup in the (y, z) projection.
+            let d1y = b.y - a.y;
+            let d1z = b.z - a.z;
+            let d2y = c.y - a.y;
+            let d2z = c.z - a.z;
+            let det = d1y * d2z - d1z * d2y;
+            if det.abs() < 1e-30 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            for k in k0..=(k1 as usize) {
+                let pz = origin.z + (k as f64 + 0.5) * h + ez;
+                for j in j0..=(j1 as usize) {
+                    let py = origin.y + (j as f64 + 0.5) * h + ey;
+                    let ry = py - a.y;
+                    let rz = pz - a.z;
+                    let u = (ry * d2z - rz * d2y) * inv;
+                    let v = (d1y * rz - d1z * ry) * inv;
+                    if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                        let x = a.x + u * (b.x - a.x) + v * (c.x - a.x);
+                        rows[k * ny + j].push(x);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut solid = vec![false; nx * ny * nz];
+    for k in 0..nz {
+        for j in 0..ny {
+            let row = &mut rows[k * ny + j];
+            if row.is_empty() {
+                continue;
+            }
+            row.sort_by(f64::total_cmp);
+            let mut ptr = 0usize;
+            for i in 0..nx {
+                let x = origin.x + (i as f64 + 0.5) * h;
+                while ptr < row.len() && row[ptr] < x {
+                    ptr += 1;
+                }
+                if ptr % 2 == 1 {
+                    solid[i + nx * (j + ny * k)] = true;
+                }
+            }
+        }
+    }
+
+    solid
+}
